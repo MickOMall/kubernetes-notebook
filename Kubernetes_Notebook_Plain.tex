@@ -1,0 +1,813 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs,tabularx,array}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\renewcommand{\arraystretch}{1.15}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\src}[2]{\par\smallskip\textbf{Read more:} \href{#1}{#2}.\par}
+\newcommand{\note}[2]{\par\smallskip\textbf{#1} #2\par\smallskip}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    columns=fullflexible,
+    keepspaces=true,
+    showstringspaces=false,
+    breaklines=true,
+    frame=single
+}
+
+\tikzset{
+    block/.style={draw,align=center,minimum height=9mm,inner sep=5pt,font=\small},
+    secure/.style={block},
+    arrow/.style={-{Latex[length=2mm]}},
+    group/.style={draw,dashed,inner sep=6pt}
+}
+
+\title{Kubernetes Fundamentals \& Security}
+\author{Mick O'Malley}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\section*{About this notebook}
+This notebook documents my study of Kubernetes from the basic architecture of a cluster to the security controls that protect Linux containers and their workloads. It is intended as a reference for learners who know basic Linux and networking and want to understand both how Kubernetes operates and how it can be hardened.
+
+The material is organized around three questions: how does Kubernetes maintain desired state, how do workloads communicate, and how do we reduce the impact of a compromised workload? The examples are illustrative learning configurations; they have not been executed against a live cluster as part of this edition. Use a disposable cluster and review version-specific documentation before applying them. The scope is primarily Linux-based Kubernetes; managed clusters and distributions such as k3s may package components differently.
+
+\setcounter{tocdepth}{1}
+\tableofcontents
+\clearpage
+\part{Kubernetes fundamentals}
+\section{Container orchestration and cluster architecture}
+Kubernetes (K8s) is a system for deploying and operating containerized applications. Rather than manually creating each container, a user declares desired state in API objects. Controllers continually reconcile observed state toward that desired state. Kubernetes can facilitate availability, scaling, and recovery; it does not automatically guarantee them.
+
+\begin{center}
+\begin{tikzpicture}[node distance=8mm]
+\node[block] (client) {kubectl / API client};
+\node[block,below=of client,minimum width=35mm] (api) {API server};
+\node[block,left=14mm of api] (etcd) {etcd};
+\node[block,right=14mm of api] (ctrl) {Controllers};
+\node[block,below=of ctrl] (sched) {Scheduler};
+\node[secure,below=20mm of api,xshift=-28mm,minimum width=48mm] (w1) {Worker A\\kubelet + runtime\\Pods};
+\node[secure,right=13mm of w1,minimum width=48mm] (w2) {Worker B\\kubelet + runtime\\Pods};
+\draw[arrow] (client)--(api);\draw[arrow,<->] (api)--(etcd);\draw[arrow,<->] (api)--(ctrl);\draw[arrow,<->] (api.south east) -- (sched.west);
+\draw[arrow,<->] (api.south)--(w1.north);\draw[arrow,<->] (api.south)--(w2.north);
+\begin{scope}[on background layer]
+\node[group,fit=(api)(etcd)(ctrl)(sched),label={[font=\footnotesize\sffamily]above left:Control plane}] {};
+\end{scope}
+\end{tikzpicture}
+\end{center}
+\subsection{Control plane and node components}
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.26\linewidth}Y@{}}
+\toprule
+\textbf{Component}&\textbf{Responsibility}\\\midrule
+API server & Front door of the cluster; processes authenticated, authorized API requests.\\
+etcd & Distributed key-value store containing persistent API state.\\
+Scheduler & Selects a suitable node for a pending, unscheduled Pod.\\
+Controller manager & Runs reconciliation loops for workloads and other resources.\\
+kubelet & Node agent that ensures assigned Pods run according to their specifications.\\
+Container runtime & Pulls images and creates, starts, stops and manages containers through the CRI.\\
+kube-proxy & Implements Service forwarding rules on nodes, unless an alternative data plane provides this function.\\
+\bottomrule
+\end{tabularx}\par
+\src{https://kubernetes.io/docs/concepts/overview/components/}{Kubernetes components}
+
+\section{Pods, labels and declarative configuration}
+A Pod is the smallest deployable workload unit in Kubernetes. It contains one or more containers, normally sharing an IP address, network namespace and port space. Containers in the Pod can talk over localhost and share explicitly mounted volumes. Pod IPs and Pod lifetimes are not stable guarantees.
+
+\subsection{API objects and desired state}
+A typical manifest contains \texttt{apiVersion}, \texttt{kind}, \texttt{metadata}, and \texttt{spec}. Metadata includes identifiers, labels and annotations. The desired state is expressed in \texttt{spec}; a controller or node agent reports observed state in \texttt{status}. Labels are key-value pairs used for grouping and selection; annotations carry additional metadata rather than selecting workloads.
+
+\begin{lstlisting}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: example-pod
+  labels:
+    app: example
+spec:
+  containers:
+    - name: web
+      image: nginx:1.28
+      ports:
+        - containerPort: 80
+      env:
+        - name: APP_ENV
+          value: "lab"
+\end{lstlisting}
+\textbf{Apply and inspect:}
+\begin{lstlisting}
+kubectl apply -f pod.yaml
+kubectl get pods -o wide
+kubectl get pods -l app=example
+kubectl describe pod example-pod
+kubectl logs example-pod
+\end{lstlisting}
+\note{Namespaces:}{Namespaces group namespaced resources and support management boundaries. They do not by themselves provide a network or security boundary. Nodes and PersistentVolumes are examples of cluster-scoped resources.}
+\src{https://kubernetes.io/docs/concepts/workloads/pods/}{Pods}
+\src{https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/}{Labels and selectors}
+
+\section{ReplicaSets, Deployments and rollouts}
+A ReplicaSet maintains a desired number of matching Pods. A Deployment manages ReplicaSets and provides declarative updates for stateless applications. A change to the Deployment's Pod template creates a new revision; scaling alone does not. The controller uses the \texttt{pod-template-hash} label to distinguish ReplicaSets created from different templates. A Deployment selector cannot be changed after creation in \texttt{apps/v1}.
+
+\begin{center}
+\begin{tikzpicture}[node distance=7mm]
+\node[block] (d) {Deployment: 3 replicas};
+\node[block,below left=10mm and 12mm of d] (old) {Old ReplicaSet};
+\node[secure,below right=10mm and 12mm of d] (new) {New ReplicaSet};
+\node[block,below=of old] (p1) {Pod v1};
+\node[secure,below left=of new] (p2) {Pod v2};
+\node[secure,below right=of new] (p3) {Pod v2};
+\draw[arrow] (d)--(old);\draw[arrow] (d)--(new);
+\draw[arrow] (old)--(p1);\draw[arrow] (new)--(p2);\draw[arrow] (new)--(p3);
+\end{tikzpicture}
+\end{center}
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.23\linewidth}Y@{}}
+\toprule
+\textbf{Strategy}&\textbf{Behavior}\\\midrule
+RollingUpdate & Gradually changes old and new ReplicaSet sizes. \texttt{maxSurge} and \texttt{maxUnavailable} control the rollout.\\
+Recreate & Removes existing Pods before creating replacement Pods during an update.\\
+Canary & Release a new version to a small fraction of traffic. Usually implemented with separate Deployments and routing controls; not a native Deployment strategy.\\
+\bottomrule
+\end{tabularx}\par
+\subsection{Managing revisions}
+\begin{lstlisting}
+kubectl rollout status deployment/web
+kubectl rollout history deployment/web
+kubectl rollout undo deployment/web
+kubectl rollout undo deployment/web --to-revision=2
+kubectl rollout pause deployment/web
+kubectl rollout resume deployment/web
+kubectl scale deployment/web --replicas=4
+\end{lstlisting}
+Pausing allows several template changes to be grouped before resuming. A failed rollout can be reported in Deployment conditions; Kubernetes does not automatically roll back a failed Deployment. Explicit rollback or external automation is required. Availability also depends on healthy Pods and correct readiness checks.
+\src{https://kubernetes.io/docs/concepts/workloads/controllers/deployment/}{Deployments}
+
+\section{Services, Ingress and traffic routing}
+A Service is a separate API object that provides a stable way to reach a changing set of backend Pods. The control plane uses label selectors to populate EndpointSlices, which hold backend addresses and conditions. The forwarding data plane uses those backends to route traffic.
+
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.22\linewidth}Y@{}}
+\toprule
+\textbf{Service}&\textbf{Use}\\\midrule
+ClusterIP & Stable virtual IP, usually accessible inside the cluster.\\
+NodePort & Exposes the Service on a port on each node (default range 30000--32767).\\
+LoadBalancer & Requests a load balancer from a supported implementation, such as a cloud provider or MetalLB. The address may be public or private.\\
+Headless & \texttt{clusterIP: None}; DNS exposes backend addresses rather than a single virtual IP. Useful for stateful clients.\\
+ExternalName & DNS alias to an external hostname; no proxying by the Service itself.\\
+\bottomrule
+\end{tabularx}\par
+\begin{center}
+\begin{tikzpicture}[node distance=6mm]
+\node[block] (u) {Client};
+\node[block,right=of u] (i) {Ingress\\controller};
+\node[block,right=of i] (s) {Service};
+\node[secure,above right=3mm and 12mm of s] (p1) {Pod A};
+\node[secure,below right=3mm and 12mm of s] (p2) {Pod B};
+\draw[arrow] (u)--(i);\draw[arrow] (i)--(s);\draw[arrow] (s)--(p1);\draw[arrow] (s)--(p2);
+\end{tikzpicture}
+\end{center}
+An Ingress defines HTTP(S) routing rules; an installed Ingress controller implements them. Gateway API is another model for traffic management. A Service can also be exposed without Ingress.
+\begin{lstlisting}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 8080
+  type: ClusterIP
+\end{lstlisting}
+\texttt{port} is the Service's listening port; \texttt{targetPort} identifies the backend's port. The selected workload must actually listen on 8080 for this example. Services without selectors can use manually managed EndpointSlices. A ClusterIP is not an access-control mechanism.
+\src{https://kubernetes.io/docs/concepts/services-networking/service/}{Services}
+\src{https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/}{EndpointSlices}
+
+\section{DNS, CNI and Pod networking}
+\subsection{CoreDNS and discovery}
+CoreDNS is a common cluster DNS implementation. Instead of storing changing Pod addresses, a client can resolve the Service name. For example, from inside the cluster, the Service named \texttt{web} in namespace \texttt{lab} typically resolves via \texttt{web.lab.svc.cluster.local} (cluster domains may vary). A same-namespace caller can often use \texttt{web} alone. For a regular Service the DNS answer is its virtual IP; for a headless Service it can be the ready backend addresses. Service environment variables are another discovery mechanism but are typically populated at Pod creation and do not dynamically track new Services.
+
+\subsection{Container Network Interface (CNI)}
+CNI is a specification and plugin model for attaching container network interfaces. When the kubelet requests a Pod sandbox through the CRI, the runtime invokes its configured CNI plugins, which set up networking and typically allocate an address, connect interfaces and install routes. A plugin may have node agents to manage network state. Examples include Calico, Cilium and Flannel; their implementations and abilities differ.
+
+\begin{center}
+\begin{tikzpicture}[node distance=8mm]
+\node[block] (k) {kubelet};
+\node[block,right=of k] (rt) {CRI runtime};
+\node[secure,right=of rt] (cni) {CNI plugin};
+\node[block,below=of cni] (net) {Pod network\\IP / routes / interface};
+\draw[arrow] (k)--(rt);\draw[arrow] (rt)--(cni);\draw[arrow] (cni)--(net);
+\end{tikzpicture}
+\end{center}
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.23\linewidth}Y@{}}
+\toprule
+\textbf{Layer}&\textbf{Responsibility}\\\midrule
+Pod network & Connectivity between Pod IPs on the same or different nodes, using plugin-specific mechanisms.\\
+Service data plane & Forwarding a stable Service endpoint to its backends (kube-proxy or a replacement implementation).\\
+CoreDNS & Converts DNS names into appropriate addresses.\\
+NetworkPolicy & Declares allowed traffic for selected Pods; needs an enforcing network implementation.\\
+\bottomrule
+\end{tabularx}\par
+\note{Troubleshooting:}{Check Pod labels, EndpointSlices, DNS resolution, backend port, NetworkPolicies and CNI health separately. Successful DNS resolution does not prove that the destination is reachable.}
+\src{https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/}{DNS for Services and Pods}
+\src{https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/}{Network plugins}
+
+\section{Configuration, storage and stateful workloads}
+\subsection{ConfigMaps and Secrets}
+ConfigMaps supply non-sensitive configuration separately from the image. Secrets store sensitive values in Kubernetes objects. Both can be referenced by environment variables or mounted as files. Environment values are initialized at container startup; mounted values may update eventually (not when mounted using \texttt{subPath}). A Secret is not necessarily encrypted at rest; see Section~\ref{sec:secrets}.
+\begin{lstlisting}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+data:
+  APP_MODE: development
+  LOG_LEVEL: info
+\end{lstlisting}
+Use \texttt{envFrom.configMapRef} to import configuration.\par Use \texttt{valueFrom.configMapKeyRef} for a single key.
+
+\subsection{Volumes and StatefulSets}
+A container's writable layer is not a durable database. Volumes can survive a container restart within a Pod, but durability depends on the volume type.
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.23\linewidth}Y@{}}
+\toprule
+\textbf{Resource}&\textbf{Purpose}\\\midrule
+emptyDir & Temporary Pod-scoped storage; removed when the Pod leaves its node.\\
+PV & PersistentVolume: a cluster storage resource, backed by an implementation.\\
+PVC & PersistentVolumeClaim: a namespaced request for storage.\\
+StorageClass & Describes a storage provisioner and its storage policy.\\
+StatefulSet & Maintains stable Pod identities, predictable ordering by default, and stable storage associations.\\
+\bottomrule
+\end{tabularx}\par
+\begin{center}
+\begin{tikzpicture}[node distance=7mm]
+\node[block] (set) {StatefulSet: database};
+\node[secure,below left=of set] (d0) {database-0};
+\node[secure,below right=of set] (d1) {database-1};
+\node[block,below=of d0] (v0) {PVC 0};
+\node[block,below=of d1] (v1) {PVC 1};
+\draw[arrow] (set)--(d0);\draw[arrow] (set)--(d1);\draw[arrow] (d0)--(v0);\draw[arrow] (d1)--(v1);
+\end{tikzpicture}
+\end{center}
+\note{Important distinction:}{A StatefulSet does not perform database replication, consistency management or synchronized writes. Those responsibilities belong to the application or an operator.}
+\src{https://kubernetes.io/docs/concepts/storage/persistent-volumes/}{Persistent volumes}
+\src{https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/}{StatefulSets}
+
+\section{Resource requests, limits and health checks}
+\subsection{Requests and limits}
+The scheduler evaluates resource requests when deciding whether a Pod fits on a node. A CPU request influences CPU shares under contention; it is not a reservation of a dedicated physical CPU. Limits constrain usage through the runtime and kernel. CPU limits throttle execution; memory limit violations can lead to out-of-memory (OOM) termination.
+
+\begin{lstlisting}
+resources:
+  requests:
+    cpu: "100m"
+    memory: "64Mi"
+  limits:
+    cpu: "500m"
+    memory: "128Mi"
+\end{lstlisting}
+100m is one-tenth of a CPU. If a limit is supplied without a corresponding request and no admission defaults apply, Kubernetes generally copies that limit into the request. Without limits, workloads may consume spare resources and contribute to contention; omission does not automatically cause crashes. ResourceQuota and LimitRange help manage resource consumption within namespaces.
+
+\subsection{Liveness, readiness and startup}
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.20\linewidth}Y@{}}
+\toprule
+\textbf{Probe}&\textbf{Result after configured failures}\\\midrule
+Liveness & The kubelet terminates the unhealthy container; restart behavior follows its restart policy.\\
+Readiness & Marks the Pod unready; ordinary Service traffic stops being directed to the unready backend. Does not restart the container.\\
+Startup & Protects slow initialization by delaying liveness/readiness probes until successful. Failure can trigger container termination and restart behavior.\\
+\bottomrule
+\end{tabularx}\par
+Probes can use \texttt{exec} (exit code 0), HTTP (status 200--399), TCP (successful connection), or gRPC health checks (stable since Kubernetes 1.27). Common fields include \texttt{initialDelaySeconds}, \texttt{periodSeconds}, \texttt{timeoutSeconds}, \texttt{failureThreshold} and \texttt{successThreshold} (must be 1 for startup/liveness).
+\begin{lstlisting}
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: 8080
+  periodSeconds: 5
+  failureThreshold: 3
+\end{lstlisting}
+The application must provide a meaningful health endpoint. An overly aggressive liveness check can cause restart loops; readiness should reflect whether the application can safely serve requests.
+\src{https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/}{Resource management}
+\src{https://kubernetes.io/docs/concepts/workloads/pods/probes/}{Probes}
+
+\clearpage
+\part{Container and cluster security}
+\section{Container internals and Linux isolation}
+Containers package a process and its dependencies using an image. The runtime prepares the container filesystem, sets up isolation, and launches the process. A conventional Linux container shares the host kernel rather than booting a full separate operating system.
+
+\begin{center}
+\begin{tikzpicture}[node distance=5mm]
+\node[block,minimum width=67mm] (a) {Container A: app + libraries};
+\node[block,minimum width=67mm,right=5mm of a] (b) {Container B: app + libraries};
+\node[secure,minimum width=139mm,below=of a,xshift=36mm] (k) {Host Linux kernel: namespaces, cgroups, capabilities, seccomp};
+\node[block,minimum width=139mm,below=of k] (h) {Host hardware};
+\draw[arrow] (a)--(a.south |- k.north);\draw[arrow] (b)--(b.south |- k.north);\draw[arrow] (k)--(h);
+\end{tikzpicture}
+\end{center}
+User-space processes access privileged kernel functionality through system calls. Isolation and resource control are enforced by the kernel. A kernel vulnerability or misconfiguration may undermine the boundary.
+
+\subsection{Namespaces}
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.22\linewidth}Y@{}}
+\toprule
+\textbf{Namespace}&\textbf{Isolates}\\\midrule
+PID & Process IDs and process visibility.\\
+Mount & Filesystem mount views.\\
+Network & Interfaces, routes, IP addresses and ports.\\
+User & Maps user and group IDs between namespaces.\\
+UTS / IPC & Hostname/domain identity and interprocess communication resources, respectively.\\
+\bottomrule
+\end{tabularx}\par
+\subsection{Cgroups and privilege}
+Control groups (cgroups) account for and constrain resources such as CPU and memory. Namespaces isolate views of resources; cgroups govern resource usage. Capabilities divide some traditional root privileges into smaller units. Running as root in a container is not identical to unrestricted host root, but container root remains dangerous, especially when user namespace remapping is not configured or powerful privileges and host mounts are granted.
+\src{https://kubernetes.io/docs/concepts/security/linux-kernel-security-constraints/}{Linux kernel security constraints}
+
+\section{Container runtimes and sandboxing}
+\subsection{Runtime layers}
+The Container Runtime Interface (CRI) is the interface Kubernetes uses to ask a runtime to manage containers and Pod sandboxes. The Open Container Initiative (OCI) specifies image and runtime formats. These standards are different.
+\begin{center}
+\begin{tikzpicture}[node distance=7mm]
+\node[block] (k) {kubelet};
+\node[block,right=of k] (c) {containerd / CRI-O};
+\node[secure,right=of c] (r) {OCI runtime\\e.g. runc};
+\node[block,below=of r] (l) {Linux container};
+\draw[arrow] (k)--node[above,font=\scriptsize]{CRI} (c);
+\draw[arrow] (c)--node[above,font=\scriptsize]{OCI} (r);\draw[arrow] (r)--(l);
+\end{tikzpicture}
+\end{center}
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.23\linewidth}Y@{}}
+\toprule
+\textbf{Tool / runtime}&\textbf{Role}\\\midrule
+Docker & Developer-facing image building, distribution and container management ecosystem.\\
+containerd / CRI-O & Container lifecycle and CRI integration with Kubernetes.\\
+runc & Low-level OCI runtime, using host kernel isolation.\\
+crictl & Diagnostic CLI for interacting with a CRI runtime on a node.\\
+gVisor / runsc & Userspace application kernel interposes on system calls and reduces direct host-kernel exposure.\\
+Kata Containers & VM-backed isolation using a guest kernel; increases separation from the host.\\
+\bottomrule
+\end{tabularx}\par
+\subsection{Tradeoffs}
+Conventional containers generally have low overhead, but share the kernel. Sandboxed runtimes may improve isolation for less-trusted workloads or multi-tenant systems, at the cost of potential performance overhead, compatibility limitations and operational complexity. No runtime guarantees that all exploits are impossible.
+
+RuntimeClass lets a workload request a configured runtime handler. The cluster must have the corresponding runtime and configuration installed. Strengthen isolation in layers: non-root users, reduced capabilities, syscall filtering, mandatory access control, workload identity and network segmentation.
+\src{https://kubernetes.io/docs/concepts/containers/runtime-class/}{RuntimeClass}
+\src{https://gvisor.dev/docs/architecture_guide/intro/}{gVisor architecture}
+\src{https://katacontainers.io/}{Kata Containers}
+
+\section{NetworkPolicies and segmentation}
+NetworkPolicies restrict traffic to and from Pods selected by labels. They are effective only with a CNI or other network implementation that enforces them. Standard Flannel alone does not provide that enforcement.
+
+Ingress controls incoming connections to selected Pods, and egress controls outgoing connections. Policies are additive: permitted traffic is the union of applicable allow rules. If the source is isolated for egress and the destination for ingress, both applicable directions must allow a connection. A default-deny posture is a starting point, not a complete policy.
+
+\begin{lstlisting}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: lab
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+\end{lstlisting}
+\begin{lstlisting}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-web-to-db
+  namespace: lab
+spec:
+  podSelector:
+    matchLabels:
+      app: db
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: web
+      ports:
+        - protocol: TCP
+          port: 5432
+\end{lstlisting}
+This permits matching web Pods in the same namespace into the database on TCP 5432. Since the default-deny policy also isolates web egress, a matching egress rule is additionally needed for the connection. DNS may need a separate permit rule, with the correct DNS backend and ports (typically UDP/TCP 53).
+\note{Selectors:}{\texttt{podSelector}, \texttt{namespaceSelector}, and \texttt{ipBlock} identify peers. A pod and namespace selector in the same peer are ANDed; separate peers are ORed. Policies are not general L7 firewalls.}
+\src{https://kubernetes.io/docs/concepts/services-networking/network-policies/}{NetworkPolicies}
+
+\section{RBAC and ServiceAccounts}
+RBAC defines what identities are authorized to do with Kubernetes API objects. It implements least privilege through rules specifying API groups, resources and verbs. Permissions are additive; standard RBAC has no explicit deny rule.
+
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.25\linewidth}Y@{}}
+\toprule
+\textbf{Object}&\textbf{Scope and function}\\\midrule
+Role & Defines rules within a namespace.\\
+ClusterRole & Cluster-scoped rule definition; can describe permissions for cluster-scoped or namespaced resources.\\
+RoleBinding & Grants a Role or ClusterRole's namespaced permissions inside the binding's namespace.\\
+ClusterRoleBinding & Grants a ClusterRole across the cluster.\\
+ServiceAccount & Namespaced identity used by a workload to interact with the API.\\
+\bottomrule
+\end{tabularx}\par
+\begin{lstlisting}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reader
+  namespace: lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pod-reader
+  namespace: lab
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: read-pods
+  namespace: lab
+subjects:
+  - kind: ServiceAccount
+    name: reader
+    namespace: lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pod-reader
+\end{lstlisting}
+A Pod can choose this identity with \texttt{spec.serviceAccountName: reader}. Modern Kubernetes typically uses short-lived, projected ServiceAccount tokens rather than automatically generated long-lived token Secrets. Set \texttt{automountServiceAccountToken: false} on workloads that do not need API access. Avoid granting wildcards, broad Secret access or permission to create highly privileged workloads unnecessarily.
+\src{https://kubernetes.io/docs/reference/access-authn-authz/rbac/}{RBAC}
+\src{https://kubernetes.io/docs/concepts/security/service-accounts/}{ServiceAccounts}
+
+\section{API security and admission control}
+The API server is a central trust boundary. An API request moves through authentication, authorization and (for applicable requests) admission controls before persistent state is changed.
+
+\begin{center}
+\begin{tikzpicture}[node distance=6mm]
+\node[block] (a) {Client};
+\node[block,right=of a] (b) {Authentication};
+\node[block,right=of b] (c) {Authorization};
+\node[secure,below=10mm of c] (d) {Admission};
+\node[block,left=of d] (e) {Persist object\\in etcd};
+\draw[arrow] (a)--(b);\draw[arrow] (b)--(c);\draw[arrow] (c)--(d);\draw[arrow] (d)--(e);
+\end{tikzpicture}
+\end{center}
+\begin{itemize}
+\item \textbf{Authentication:} establishes identity using supported credentials such as client certificates, OIDC tokens or ServiceAccount tokens.
+\item \textbf{Authorization:} decides if that identity may perform the requested action; RBAC is a common mechanism.
+\item \textbf{Admission:} validates or mutates applicable API requests after authorization, before the object is stored. Admission controllers and policies can enforce workload requirements. Ordinary reads do not go through admission.
+\end{itemize}
+
+\subsection{Control-plane hardening}
+\begin{itemize}
+\item Use TLS for API communication, restrict API exposure, and manage client credentials securely. Disable or tightly restrict anonymous access according to operational requirements.
+\item Apply least privilege to user and workload identities. Limit access to etcd and kubelet endpoints; protect certificates and kubeconfig files.
+\item Use the Node authorizer with the NodeRestriction admission plugin where appropriate to constrain kubelet actions.
+\item Use admission policy (built-in controls, ValidatingAdmissionPolicy, or appropriately configured policy tooling such as Gatekeeper) and audit logging to improve visibility and prevent unsafe changes.
+\end{itemize}
+\note{Security model:}{Authentication answers who; authorization answers whether the identity can perform the action; admission checks the requested object or action against policy. Passing one layer is not the same as passing all layers.}
+\src{https://kubernetes.io/docs/concepts/security/controlling-access/}{Controlling access to the API}
+\src{https://kubernetes.io/docs/concepts/security/security-checklist/}{Security checklist}
+
+\section{Secrets management and encryption}
+\label{sec:secrets}
+Secrets separate sensitive material from application images and source code. Base64 is encoding, not encryption. A Secret may be decoded by someone with sufficient API or storage access. Standard upstream Kubernetes does not encrypt Secret data at rest unless configured; managed platforms may enable encryption by default.
+
+\subsection{Protecting credentials}
+\begin{itemize}
+\item Keep secrets out of repositories, even in base64 form. Use a secure deployment-time mechanism or external secret manager.
+\item Scope access using RBAC. Prefer mounting only the secrets a workload requires instead of granting broad Secret API reads.
+\item Encrypt API data in etcd using a configured provider, manage keys separately, and use TLS for data in transit.
+\item Rotate credentials and ensure applications reload them as appropriate. Mounted secrets may update asynchronously; environment variables generally require a container restart to change.
+\end{itemize}
+
+\begin{lstlisting}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: example-credentials
+type: Opaque
+stringData:
+  username: example-user
+  password: REPLACE_WITH_LAB_ONLY_VALUE
+\end{lstlisting}
+The \texttt{stringData} field accepts cleartext input and the API converts it to the encoded \texttt{data} representation. Never commit a real credential to a manifest. The placeholder is illustrative only.
+
+\subsection{Encryption at rest}
+An API server encryption configuration specifies protected resource types and a list of providers. The first provider is used for writes, and providers are tried for reads as appropriate. For example, a KMS provider can use external key management. An \texttt{identity} provider represents plaintext storage, not a user identity provider. If plaintext data exists before encryption is enabled, existing resources must be rewritten while the new provider is active to ensure the stored data is encrypted. Carefully plan provider ordering, secure key backups and key rotation.
+
+External systems such as HashiCorp Vault may supply or centrally manage secrets; the integration and rotation behavior depend on how the cluster and application are configured.
+\note{Defense in depth:}{Encryption at rest does not stop an authorized API reader from obtaining a Secret. RBAC, credential lifecycle, network protections and workload hardening are complementary.}
+\src{https://kubernetes.io/docs/concepts/configuration/secret/}{Secrets}
+\src{https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/}{Encrypting confidential data at rest}
+
+\section{SecurityContext, capabilities and kernel protections}
+\label{sec:hardening}
+A Pod or container security context declares execution properties. Container settings override overlapping Pod settings; some fields apply only at the container level.
+
+\begin{lstlisting}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hardened-demo
+  namespace: lab
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: "10m"
+          memory: "16Mi"
+        limits:
+          cpu: "100m"
+          memory: "32Mi"
+\end{lstlisting}
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.37\linewidth}Y@{}}
+\toprule
+\textbf{Setting}&\textbf{Effect}\\\midrule
+\texttt{runAsNonRoot} / \texttt{runAsUser} & Require non-root operation and set the UID.\\
+\texttt{allowPrivilegeEscalation: false} & Prevent gaining additional privileges via mechanisms such as setuid execution.\\
+\texttt{capabilities.drop: ["ALL"]} & Remove Linux capabilities; add only those demonstrably necessary.\\
+\texttt{readOnlyRootFilesystem: true} & Prevent writes to the root filesystem; provide separate writable volumes when needed.\\
+\texttt{privileged: true} & Grants broad privileges and weakens isolation. Avoid for ordinary workloads.\\
+\bottomrule
+\end{tabularx}\par
+Image compatibility matters. Some applications expect to write to the filesystem or bind a low port; adapt the image or mount appropriate writable paths rather than simply removing controls.
+\src{https://kubernetes.io/docs/tasks/configure-pod-container/security-context/}{Security context}
+
+\section{Seccomp, AppArmor and SELinux}
+These Linux security mechanisms provide additional layers of defense against compromised or misbehaving processes. They complement namespace isolation, capabilities and resource controls.
+
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.18\linewidth}Y Y@{}}
+\toprule
+\textbf{Control}&\textbf{What it restricts}&\textbf{How it works}\\\midrule
+Seccomp & System calls available to a process. & Kernel-enforced syscall filtering.\\
+AppArmor & Access to resources such as file paths and permitted operations. & Mandatory access control using application profiles.\\
+SELinux & Access between subjects and objects (files, ports, processes). & Mandatory access control using labels, contexts and policy.\\
+\bottomrule
+\end{tabularx}\par
+\subsection{Applying profiles}
+Seccomp can use \texttt{RuntimeDefault}, \texttt{Localhost}, or \texttt{Unconfined}. Runtime default profiles differ between runtimes; default activation can also depend on kubelet configuration. Explicitly specifying an appropriate profile avoids relying on an assumption. Custom local profiles must be installed on eligible nodes.
+\begin{lstlisting}
+securityContext:
+  seccompProfile:
+    type: RuntimeDefault
+  appArmorProfile:
+    type: RuntimeDefault
+\end{lstlisting}
+The modern Kubernetes AppArmor API uses \texttt{securityContext.appArmorProfile} (stable since 1.31), replacing older annotation-based configurations. AppArmor must be supported and enabled on the node. SELinux configuration is exposed through \texttt{seLinuxOptions}; labels and policies must match the host distribution and available policy.
+
+\subsection{Security Profiles Operator (SPO)}
+Custom profiles have a lifecycle: record or author, distribute, apply, validate, and maintain. SPO can automate distribution and management of security profiles on Kubernetes nodes through custom resources and supporting components. Depending on release and feature support, profile recording can use eBPF or audit logs; binding can associate profiles with workloads. Recorded behavior is a starting point, not proof that the policy fully covers every legitimate execution path.
+\note{Threat model:}{Seccomp reduces exposed syscalls; AppArmor and SELinux restrict access to resources. These measures can limit impact but do not guarantee protection against all kernel exploits.}
+\src{https://kubernetes.io/docs/concepts/security/linux-kernel-security-constraints/}{Linux kernel security constraints}
+\src{https://github.com/kubernetes-sigs/security-profiles-operator}{Security Profiles Operator}
+
+\section{Pod Security Standards and Admission}
+Pod Security Standards (PSS) define three progressively more restrictive profiles. Pod Security Admission (PSA) is the built-in admission mechanism that applies these standards. The older PodSecurityPolicy API was removed in Kubernetes 1.25.
+
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.23\linewidth}Y@{}}
+\toprule
+\textbf{Level}&\textbf{Description}\\\midrule
+Privileged & Permissive; allows unrestricted configurations, including ones with known privilege escalation risks.\\
+Baseline & Prevents common privilege escalation paths, such as privileged containers and several host namespace settings.\\
+Restricted & Stricter hardening requirements, including non-root operation, limits on capabilities and acceptable seccomp settings for Linux workloads.\\
+\bottomrule
+\end{tabularx}\par
+
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.23\linewidth}Y@{}}
+\toprule
+\textbf{Mode}&\textbf{Action on violations}\\\midrule
+enforce & Rejects non-compliant Pod creation or applicable updates.\\
+audit & Adds audit annotations for violations; does not reject by itself.\\
+warn & Returns a user-facing warning; does not reject by itself.\\
+\bottomrule
+\end{tabularx}\par
+\begin{lstlisting}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lab
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+\end{lstlisting}
+This namespace rejects Pods violating Baseline while surfacing Restricted violations through audit and warning. In a real environment, pin standard versions as appropriate and test policy updates. Enforcement occurs at admission, not by automatically killing every existing noncompliant Pod. A Deployment object can be accepted while creation of its noncompliant Pods is blocked.
+\note{Putting it together:}{PSS is the standard; PSA is the admission controller. Neither replaces runtime protections, identity controls, network policies or monitoring.}
+\src{https://kubernetes.io/docs/concepts/security/pod-security-standards/}{Pod Security Standards}
+\src{https://kubernetes.io/docs/concepts/security/pod-security-admission/}{Pod Security Admission}
+
+\clearpage
+\part{Practical reference}
+\section{Putting the components together}
+This sample architecture illustrates how a user-facing workload might be deployed in a cluster. The diagram distinguishes application traffic from workload controllers and configuration.
+
+\begin{center}
+\begin{tikzpicture}[node distance=6mm]
+\node[block] (client) {External client};
+\node[block,below=of client] (ing) {Ingress controller};
+\node[block,below=of ing] (svc) {Web Service};
+\node[block,left=29mm of svc] (dep) {Deployment};
+\node[block,below=of dep] (rs) {ReplicaSet};
+\node[secure,below left=8mm and 2mm of svc] (w1) {Web Pod A};
+\node[secure,below right=8mm and 2mm of svc] (w2) {Web Pod B};
+\node[block,right=10mm of svc] (conf) {ConfigMap\\Secret};
+\node[block,below=12mm of w1,xshift=16mm] (dbs) {Database Service};
+\node[secure,below=of dbs] (db) {Stateful database Pod};
+\node[block,below=of db] (pv) {PVC / persistent storage};
+\draw[arrow] (client)--(ing);\draw[arrow] (ing)--(svc);
+\draw[arrow] (svc)--(w1);\draw[arrow] (svc)--(w2);
+\node[group,fit=(w1)(w2)] (apps) {};\draw[arrow,dashed] (dep)--(rs);\draw[arrow,dashed] (rs.east)--(apps.west);
+
+\draw[arrow,dashed] (conf)--(apps.north east);
+\draw[arrow] (w1)--(dbs);\draw[arrow] (w2)--(dbs);\draw[arrow] (dbs)--(db);\draw[arrow] (db)--(pv);
+\end{tikzpicture}
+\end{center}
+Solid arrows depict representative traffic or storage relationships; dashed arrows depict management or configuration relationships. In this example, an Ingress controller forwards traffic to the web application, which communicates with a database behind an internal Service.
+
+\subsection{Hardening checklist}
+\begin{itemize}
+\item Narrow exposed Services and Ingress routes; configure authenticated, encrypted connections where appropriate.
+\item Isolate app and database traffic with tested NetworkPolicies.
+\item Use a dedicated ServiceAccount only with needed API permissions.
+\item Enforce workload admission requirements; run containers without unnecessary privileges.
+\item Configure readiness, resource requests and limits, and monitor application and cluster health.
+\item Use trusted, scanned images and a controlled update process. Pin a reviewed image digest for production deployments.
+\item Protect cluster secrets, backups, API credentials and encryption keys.
+\end{itemize}
+
+\section{Example Deployment and Service}
+An illustrative pair of manifests for learning Deployments, labels, ports, probes, limits, and rolling updates. Apply to a disposable environment, not a production cluster. This uses a basic nginx image to teach functionality; the non-root hardening example in Section~\ref{sec:hardening} is separate.
+\begin{lstlisting}[basicstyle=\ttfamily\footnotesize]
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: nginx
+          image: nginx:1.28
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "128Mi"
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 80
+  type: ClusterIP
+\end{lstlisting}
+\textbf{Practice:} Save as \texttt{web.yaml}, apply it to a test namespace, inspect ReplicaSets and EndpointSlices, and verify a rollout. This teaching example is not a complete hardened production manifest.
+
+\section{kubectl command and troubleshooting reference}
+\small
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.56\linewidth}Y@{}}
+\toprule
+\textbf{Command}&\textbf{Purpose}\\\midrule
+\texttt{kubectl config current-context}&Confirm target cluster context.\\
+\texttt{kubectl config get-contexts}&List available contexts.\\
+\texttt{kubectl get nodes -o wide}&Inspect nodes.\\
+\texttt{kubectl get pods -A}&List Pods across namespaces.\\
+\texttt{kubectl get deploy,rs,svc -n lab}&Inspect workloads and Services.\\
+\texttt{kubectl describe pod NAME -n lab}&Inspect status and events.\\
+\texttt{kubectl logs NAME -n lab --previous}&Read prior container logs (if available).\\
+\texttt{kubectl get events -n lab}&Inspect recent cluster events.\\
+\texttt{kubectl get endpointslices -n lab}&Inspect Service backend discovery.\\
+\texttt{kubectl get networkpolicy -n lab}&Review configured network policies.\\
+\texttt{kubectl auth can-i list pods -n lab}&Check current identity authorization.\\
+\texttt{kubectl top pods -n lab}&Inspect resource usage (metrics API needed).\\
+\texttt{kubectl apply --dry-run=server -f FILE}&Validate a manifest against API/admission.\\
+\bottomrule
+\end{tabularx}\par
+\normalsize
+\subsection{Diagnostic workflow}
+\par\noindent\begin{tabularx}{\linewidth}{@{}p{0.23\linewidth}Y@{}}
+\toprule
+\textbf{Symptom}&\textbf{Investigate}\\\midrule
+Pending Pod & Scheduling events, resource requests, taints, affinity, PVC status.\\
+ImagePullBackOff & Image name/tag, registry authentication, connectivity.\\
+CrashLoopBackOff & Previous logs, command, configuration, liveness/startup probes and OOM events.\\
+Service unreachable & Selectors, EndpointSlices, readiness, ports, DNS and policies.\\
+Forbidden API call & Identity, namespace, verb, resource and applicable RBAC bindings.\\
+Admission rejection & Policy violations and security context; fix the manifest rather than disabling controls.\\
+\bottomrule
+\end{tabularx}\par
+\note{Practice safely:}{Confirm the context and namespace before changing anything. Use a dedicated, disposable lab cluster. Document the actual command, expected result and observed result separately.}
+\src{https://kubernetes.io/docs/reference/kubectl/quick-reference/}{kubectl quick reference}
+
+\section{Learning lab roadmap}
+The following exercises are proposed practice tasks rather than completed experiments. Use a local test cluster or a browser-based sandbox; choose a network implementation that supports NetworkPolicy for the networking lab.
+
+\begin{enumerate}
+\item \textbf{Reconciliation.} Deploy three replicas, delete one Pod, observe the replacement, scale the Deployment, then change the image and inspect its revision history. Practice rollback.
+\item \textbf{Services and DNS.} Run a test client, resolve the Service hostname and send a request. Deliberately change a selector in the lab, inspect the EndpointSlices and repair the mismatch.
+\item \textbf{RBAC and identity.} Create a namespaced ServiceAccount, Role and RoleBinding. Verify allowed and forbidden operations using \texttt{kubectl auth can-i} or an appropriately authorized impersonation test.
+\item \textbf{Network isolation.} With a supporting CNI, apply default-deny and narrowly scoped allow rules. Confirm connectivity before and after. Account for DNS and both traffic directions.
+\item \textbf{Admission and hardening.} Label a namespace with Baseline or Restricted policy. Compare a deliberately noncompliant manifest using server dry-run with a compatible non-root manifest. Inspect admission feedback.
+\item \textbf{Health and resources.} Configure health endpoints and resource requests/limits. Observe readiness during a controlled failure, and examine events after a container restart. Do not use excessive resource loads on shared infrastructure.
+\end{enumerate}
+
+\subsection{Review prompts}
+\begin{itemize}
+\item Trace an API request from \texttt{kubectl apply} through admission, scheduling and container creation.
+\item Explain the difference between a namespace, a cgroup, a capability and a seccomp profile.
+\item Explain why a Secret encoded in base64 still requires access control and encryption at rest.
+\item Describe how you would limit lateral movement from a compromised Pod.
+\item Explain what happens when a Deployment's new image cannot start, and how to recover safely.
+\end{itemize}
+\note{Next steps:}{Expand this notebook with tested commands, observed outputs and diagrams as the labs are completed. Useful future topics include Helm, image signature verification, autoscaling, backup/recovery and runtime monitoring.}
+
+\section{References and learning resources}
+The original 28 pages of personal notes were developed while watching public Kubernetes tutorials. This edition reorganizes and paraphrases those topics, with corrections and additional illustrations based on current documentation. The diagrams and examples are learning aids, not copied tutorial graphics.
+
+\subsection{Primary documentation}
+\begin{itemize}
+\item Kubernetes, \href{https://kubernetes.io/docs/concepts/}{Concepts}, including cluster architecture, workloads, storage and networking.
+\item Kubernetes, \href{https://kubernetes.io/docs/concepts/security/security-checklist/}{Security Checklist} and \href{https://kubernetes.io/docs/concepts/security/}{Security Concepts}.
+\item Kubernetes, \href{https://kubernetes.io/docs/tasks/}{Tasks}, including encryption at rest and configuring security contexts.
+\item Kubernetes, \href{https://kubernetes.io/docs/reference/}{API and command reference}.
+\item Kubernetes SIGs, \href{https://github.com/kubernetes-sigs/security-profiles-operator}{Security Profiles Operator}.
+\item \href{https://gvisor.dev/}{gVisor} and \href{https://katacontainers.io/}{Kata Containers}.
+\end{itemize}
+
+\subsection{Video study resources}
+\begin{itemize}
+\item TechWorld with Nana, \href{https://www.youtube.com/watch?v=0swOh5C3OVM}{Kubernetes Volumes Explained} and \href{https://www.youtube.com/watch?v=T4Z7visMM4E}{Kubernetes Services Explained}.
+\item Killer Shell, \href{https://www.youtube.com/watch?v=d9xfB5qaOfg}{CKS Full Course}. Some examples reflect earlier Kubernetes versions.
+\item Drewbernetes, \href{https://www.youtube.com/watch?v=8kQmqfV4bvI}{Kubernetes Security: Seccomp}.
+\item TechWorld with Sahana, \href{https://www.youtube.com/watch?v=-aYxWOM8DsI}{Kubernetes Services and DNS Explained}.
+\item \href{https://www.youtube.com/watch?v=PtwchUER_ao}{Understanding Kubernetes CNI: Networking Plugins Explained}.
+\item Marco Lenzo, \href{https://www.youtube.com/watch?v=BWUooBKJRcE}{Kubernetes Deployments Explained}.
+\item Thetips4you, \href{https://www.youtube.com/watch?v=5xtUmlARaZs}{Setting Resource Requests and Limits}.
+\item Mirantis, \href{https://www.youtube.com/watch?v=kYXiS7rIWzg}{Kubernetes Health Checks for Application Stability}.
+\item RX-M, \href{https://www.youtube.com/watch?v=QUyBLRH5wBI}{Kubernetes Pod Security Admission}.
+\item Cosmin Cojocar, Linux Foundation, \href{https://www.youtube.com/watch?v=Padw5duODy4}{Improving Containers Isolation in Kubernetes}.
+\end{itemize}
+\subsection{Practice environments}
+\href{https://killercoda.com/killer-shell-cka}{Killercoda CKA scenarios} and \href{https://killercoda.com/killer-shell-cks}{Killercoda CKS scenarios}. Check availability and cluster version before beginning.
+
+\vfill
+{\small Version 0.1 --- Initial learning edition. Corrections, expanded labs and additional references will be incorporated in subsequent editions.}
+\end{document}
