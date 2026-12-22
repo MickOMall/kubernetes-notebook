@@ -1,0 +1,432 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{listings}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{parskip}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    columns=fullflexible
+}
+
+\title{Kubernetes Practical Demonstrations\\
+\large Demo 02: Services, DNS, and Networking}
+\author{Michael O'Malley}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\section{Overview}
+
+This demonstration explores Kubernetes networking through
+the implementation of ClusterIP and NodePort Services,
+EndpointSlices, CoreDNS resolution, and service discovery
+within a multi-node Kubernetes cluster.
+
+\section{Environment}
+
+\begin{itemize}
+    \item Killercoda Kubernetes Sandbox
+    \item Kubernetes v1.37.1
+    \item Two-node cluster
+    \item Cilium CNI
+    \item CoreDNS
+    \item Nginx
+    \item BusyBox
+\end{itemize}
+
+\section{Objectives}
+
+\begin{itemize}
+    \item Implement ClusterIP and NodePort Services.
+    \item Understand Service selectors and EndpointSlices.
+    \item Verify internal network connectivity.
+    \item Test Kubernetes DNS resolution.
+    \item Understand Service resilience.
+    \item Identify networking-related security considerations.
+\end{itemize}
+
+\section{Namespace and Deployment}
+
+A dedicated namespace was created to organize the
+resources used throughout the demonstration.
+
+\begin{lstlisting}
+kubectl create namespace demo-02
+kubectl config set-context --current --namespace=demo-02
+\end{lstlisting}
+
+An nginx Deployment containing three replicas was created.
+
+\begin{lstlisting}
+kubectl create deployment web \
+  --image=nginx:1.27 \
+  --replicas=3 \
+  --dry-run=client -o yaml > deployment.yaml
+
+kubectl apply -f deployment.yaml
+kubectl get pods -o wide
+\end{lstlisting}
+
+Each Pod receives an individual IP address. Since Pods
+are ephemeral, these addresses may change when Pods are
+deleted or replaced.
+
+Services provide a stable networking abstraction that
+allows applications to communicate independently of
+individual Pod IP addresses.
+
+\section{ClusterIP Service}
+
+A ClusterIP Service was created to provide stable internal
+access to the nginx Deployment.
+
+\begin{lstlisting}
+kubectl expose deployment web \
+  --name=web-service \
+  --port=80 \
+  --target-port=80 \
+  --type=ClusterIP \
+  --dry-run=client -o yaml > service.yaml
+
+kubectl apply -f service.yaml
+kubectl get svc
+kubectl describe svc web-service
+\end{lstlisting}
+
+\subsection{Service Manifest}
+
+\begin{lstlisting}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-service
+spec:
+  type: ClusterIP
+  selector:
+    app: web
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 80
+\end{lstlisting}
+
+\subsection{Observed Configuration}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Property & Value \\
+\midrule
+Service Name & web-service \\
+ClusterIP & 10.101.12.232 \\
+Service Port & 80 \\
+Target Port & 80 \\
+Selector & app=web \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The Service uses the label selector \texttt{app=web}
+to identify its backend Pods.
+
+The Service port defines where clients connect, while
+the target port defines the destination port on the
+backend Pods.
+
+\section{EndpointSlices}
+
+EndpointSlices track the network endpoints associated
+with a Kubernetes Service.
+
+\begin{lstlisting}
+kubectl get endpointslices
+kubectl get pods -o wide
+\end{lstlisting}
+
+The following backend addresses were observed:
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Pod IP & Node \\
+\midrule
+192.168.1.134 & node01 \\
+192.168.1.51 & node01 \\
+192.168.0.183 & controlplane \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The EndpointSlice contained all three nginx Pod IP
+addresses, demonstrating that a Service can provide
+connectivity to backend Pods across multiple nodes.
+
+\section{Internal Connectivity}
+
+A temporary BusyBox Pod was created to act as an
+internal client.
+
+\begin{lstlisting}
+kubectl run client \
+  --image=busybox:1.36 \
+  --restart=Never -- sleep 3600
+
+kubectl exec -it client -- sh
+\end{lstlisting}
+
+Connectivity was tested using the ClusterIP address.
+
+\begin{lstlisting}
+wget -qO- http://10.101.12.232
+\end{lstlisting}
+
+The nginx welcome page was successfully returned,
+confirming internal HTTP connectivity through the Service.
+
+\section{CoreDNS and Service Discovery}
+
+Kubernetes provides internal DNS resolution through
+CoreDNS.
+
+\begin{lstlisting}
+nslookup web-service
+wget -qO- http://web-service
+\end{lstlisting}
+
+The fully qualified domain name was also tested.
+
+\begin{lstlisting}
+nslookup web-service.demo-02.svc.cluster.local
+\end{lstlisting}
+
+\subsection{Observed DNS Output}
+
+\begin{lstlisting}
+Server: 10.96.0.10
+Address: 10.96.0.10:53
+
+Name: web-service.demo-02.svc.cluster.local
+Address: 10.101.12.232
+\end{lstlisting}
+
+The Service hostname successfully resolved to its
+ClusterIP address.
+
+The fully qualified domain name follows the structure:
+
+\begin{lstlisting}
+<service>.<namespace>.svc.<cluster-domain>
+\end{lstlisting}
+
+DNS-based service discovery eliminates the need for
+applications to hardcode individual Pod IP addresses.
+
+\subsection{Troubleshooting}
+
+Initial DNS queries returned additional NXDOMAIN
+responses for unsuccessful DNS search suffixes.
+However, the intended Service hostname resolved
+successfully.
+
+An HTTPS request was also attempted but did not
+establish connectivity because the Service was
+configured for HTTP on port 80 rather than HTTPS
+on port 443.
+
+\section{Service Resilience}
+
+Services provide stable connectivity even when
+individual backend Pods are replaced.
+
+\begin{lstlisting}
+kubectl delete pod <pod-name>
+
+kubectl get pods -o wide
+kubectl get endpointslices
+kubectl get svc
+
+kubectl exec client -- wget -qO- http://web-service
+\end{lstlisting}
+
+The ReplicaSet controller maintains the desired
+number of replicas. Kubernetes updates EndpointSlices
+to reflect changes in backend Pod availability.
+
+The Service ClusterIP remains unchanged throughout
+normal backend Pod replacement.
+
+\section{NodePort Service}
+
+A NodePort Service was created to provide access
+through node IP addresses and an allocated port.
+
+\begin{lstlisting}
+kubectl expose deployment web \
+  --name=web-nodeport \
+  --type=NodePort \
+  --port=80 \
+  --target-port=80 \
+  --dry-run=client -o yaml > nodeport.yaml
+
+kubectl apply -f nodeport.yaml
+kubectl get svc
+kubectl get nodes -o wide
+\end{lstlisting}
+
+\subsection{NodePort Manifest}
+
+\begin{lstlisting}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-nodeport
+spec:
+  type: NodePort
+  selector:
+    app: web
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 80
+\end{lstlisting}
+
+\subsection{Observed Configuration}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Property & Value \\
+\midrule
+Service Name & web-nodeport \\
+ClusterIP & 10.102.235.28 \\
+Service Port & 80 \\
+Target Port & 80 \\
+NodePort & 30565 \\
+Control Plane IP & 172.30.1.2 \\
+Worker Node IP & 172.30.2.2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Connectivity was tested from within the sandbox.
+
+\begin{lstlisting}
+curl http://172.30.1.2:30565
+curl http://172.30.2.2:30565
+\end{lstlisting}
+
+NodePort connectivity was successfully established
+within the sandbox environment.
+
+The default NodePort allocation range is
+30000--32767.
+
+\subsection{Traffic Policies}
+
+By default, a NodePort Service uses
+\texttt{externalTrafficPolicy: Cluster}, allowing
+traffic to be forwarded to eligible backend Pods
+across the cluster.
+
+Setting the policy to \texttt{Local} restricts
+external traffic forwarding to eligible endpoints
+on the receiving node.
+
+\section{Service Type Comparison}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Property & ClusterIP & NodePort \\
+\midrule
+Internal Connectivity & Yes & Yes \\
+Node-Level Access & No & Yes \\
+Stable ClusterIP & Yes & Yes \\
+Additional Node Port & No & Yes \\
+Public Access Guaranteed & No & No \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Security Considerations}
+
+\begin{itemize}
+
+    \item ClusterIP reduces external exposure but
+    does not provide network isolation.
+
+    \item NodePort increases the potential attack
+    surface by exposing an application through
+    node-level ports.
+
+    \item Creating a NodePort does not automatically
+    make an application publicly accessible.
+    Accessibility depends on routing, firewall rules,
+    and infrastructure configuration.
+
+    \item Kubernetes permits Pod-to-Pod communication
+    by default, including communication across
+    namespaces.
+
+    \item NetworkPolicies can restrict ingress and
+    egress traffic when supported by the networking
+    implementation.
+
+    \item DNS resolution provides service discovery,
+    not authentication or authorization.
+
+    \item Sensitive internal applications should
+    implement network segmentation, authentication,
+    and encryption.
+
+\end{itemize}
+
+\section{Key Takeaways}
+
+\begin{itemize}
+    \item Services provide stable connectivity to
+    ephemeral Pods.
+
+    \item Label selectors determine Service backends.
+
+    \item EndpointSlices track backend network endpoints.
+
+    \item CoreDNS provides internal service discovery.
+
+    \item NodePort extends ClusterIP functionality
+    through node-level ports.
+
+    \item Network connectivity and network security
+    are separate concepts.
+
+    \item NetworkPolicies are necessary when implementing
+    Kubernetes network segmentation.
+\end{itemize}
+
+\section{Cleanup}
+
+\begin{lstlisting}
+kubectl config set-context --current --namespace=default
+kubectl delete namespace demo-02
+\end{lstlisting}
+
+\section{Conclusion}
+
+This demonstration successfully implemented Kubernetes
+ClusterIP and NodePort Services, verified internal
+connectivity, and demonstrated DNS-based service discovery
+within a multi-node cluster.
+
+These concepts establish the networking foundation
+necessary for implementing NetworkPolicies, network
+segmentation, and defense-in-depth strategies in
+Kubernetes environments.
+
+\end{document}
