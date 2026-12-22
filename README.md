@@ -25,11 +25,14 @@ A continuously evolving technical notebook documenting my study of Kubernetes, c
 
 ## Technical Notebook
 
+- [Full Technical Notebook (PDF)](Kubernetes_Notebook_Plain.pdf)
 - [LaTeX Source](Kubernetes_Notebook_Plain.tex)
 
 ## Practical Demonstrations
 
-The `demos/` directory will contain hands-on exercises, YAML manifests, implementation notes, and testing results as I continue developing my Kubernetes skills.
+| Demo | Topic | Status |
+|---|---|---|
+| 01 | [Deployments, Scaling, and Rollbacks](demos/01-deployments-scaling-rollbacks) | Complete |
 
 ## Project Status
 
