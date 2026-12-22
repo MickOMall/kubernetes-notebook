@@ -13,8 +13,8 @@ Each demonstration will include:
 ## Planned Demonstrations
 
 - [x] Deployments, scaling, and rollbacks
-- [ ] Services and DNS
-- [ ] NetworkPolicies
+- [x] Services and DNS
+- [x] NetworkPolicies
 - [ ] RBAC and ServiceAccounts
 - [ ] Secrets management
 - [ ] Container hardening
