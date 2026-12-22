@@ -1,0 +1,1119 @@
+
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+
+\usetikzlibrary{positioning,arrows.meta}
+
+\definecolor{codebackground}{RGB}{246,246,246}
+\definecolor{codeborder}{RGB}{210,210,210}
+
+\lstdefinestyle{terminal}{
+    basicstyle=\ttfamily\small,
+    backgroundcolor=\color{codebackground},
+    frame=single,
+    rulecolor=\color{codeborder},
+    breaklines=true,
+    columns=fullflexible,
+    keepspaces=true,
+    showstringspaces=false,
+    xleftmargin=4pt,
+    xrightmargin=4pt,
+    aboveskip=10pt,
+    belowskip=10pt
+}
+
+\lstset{style=terminal}
+
+\setlist[itemize]{noitemsep,topsep=4pt}
+\setlist[enumerate]{itemsep=5pt}
+
+\title{
+    \textbf{Kubernetes Practical Demonstration 01}\\[6pt]
+    \large Deployment Lifecycle, Self-Healing,\\
+    Scaling, and Rollback Recovery
+}
+
+\author{
+    Michael (Mick) O'Malley\\
+    \small Muhlenberg College\\
+    \small Kubernetes Technical Notebook
+}
+
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This demonstration investigates the lifecycle of a
+Kubernetes Deployment through namespace isolation,
+replica management, automated Pod replacement,
+horizontal scaling, rolling updates, and recovery
+from a failed deployment. An NGINX application was
+deployed in a dedicated namespace and subjected to
+intentional operational changes and failures.
+Observations were collected through the Kubernetes
+command-line interface to examine how Kubernetes
+controllers reconcile desired and observed state.
+The demonstration also considers the relationship
+between workload availability, deployment safety,
+and infrastructure security.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Objectives}
+
+The objectives of this demonstration were to:
+
+\begin{itemize}
+    \item Create and manage Kubernetes resources within
+    a dedicated namespace.
+    \item Understand the relationship between Deployments,
+    ReplicaSets, Pods, and containers.
+    \item Observe automated recovery following Pod deletion.
+    \item Perform horizontal scaling without modifying
+    the application image.
+    \item Execute a rolling update between application
+    versions.
+    \item Investigate an unsuccessful image deployment.
+    \item Restore a previously functioning application
+    version using deployment revision history.
+    \item Relate Kubernetes lifecycle management to
+    infrastructure reliability and security.
+\end{itemize}
+
+\section{Laboratory Environment}
+
+All practical exercises were performed in an interactive
+Kubernetes sandbox provided by Killercoda.
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+\textbf{Component} & \textbf{Configuration} \\
+\midrule
+Environment & Killercoda Kubernetes sandbox \\
+Namespace & \texttt{demo01} \\
+Deployment & \texttt{web} \\
+Container & \texttt{nginx} \\
+Initial image & \texttt{nginx:1.27} \\
+Updated image & \texttt{nginx:1.28} \\
+Intentional failure & \texttt{nginx:1000} \\
+Update strategy & RollingUpdate \\
+Maximum surge & 25\% \\
+Maximum unavailable & 25\% \\
+Management interface & kubectl \\
+\bottomrule
+\end{tabularx}
+\caption{Laboratory configuration.}
+\end{table}
+
+The exact Kubernetes server version and underlying
+node configuration were not recorded during the
+original exercise. These experiments demonstrate
+workload behavior in a laboratory environment rather
+than production infrastructure.
+
+Throughout this document, the full \texttt{kubectl}
+command is used in place of its commonly configured
+alias, \texttt{k}.
+
+\section{Kubernetes Controller Architecture}
+
+Kubernetes operates through a declarative model.
+Rather than manually maintaining every individual
+container, an operator specifies the intended
+configuration of a workload. Kubernetes controllers
+continuously work to bring the observed state of the
+cluster into alignment with that configuration.
+
+\begin{figure}[H]
+\centering
+
+\begin{tikzpicture}[
+    component/.style={
+        draw,
+        rectangle,
+        rounded corners=2pt,
+        minimum width=3cm,
+        minimum height=0.9cm,
+        align=center,
+        font=\small
+    },
+    pod/.style={
+        draw,
+        rectangle,
+        minimum width=2.3cm,
+        minimum height=0.8cm,
+        align=center,
+        font=\small
+    },
+    arrow/.style={-{Stealth},thick},
+    node distance=0.8cm
+]
+
+\node[component] (user) {Operator / kubectl};
+
+\node[component,below=of user] (api)
+    {API Server};
+
+\node[component,right=1.5cm of api] (etcd)
+    {etcd};
+
+\node[component,below=of api] (deploy)
+    {Deployment Controller};
+
+\node[component,below=of deploy] (rs)
+    {ReplicaSet Controller};
+
+\node[pod,below=1cm of rs] (pod2)
+    {Pod 2};
+
+\node[pod,left=0.6cm of pod2] (pod1)
+    {Pod 1};
+
+\node[pod,right=0.6cm of pod2] (pod3)
+    {Pod 3};
+
+\draw[arrow] (user) -- (api);
+\draw[arrow,<->] (api) -- (etcd);
+\draw[arrow,<->] (api) -- (deploy);
+\draw[arrow] (deploy) -- (rs);
+\draw[arrow] (rs) -- (pod1);
+\draw[arrow] (rs) -- (pod2);
+\draw[arrow] (rs) -- (pod3);
+
+\end{tikzpicture}
+
+\caption{Simplified logical relationship between
+a Deployment and its managed Pods. Controllers
+interact through the Kubernetes API; the scheduler
+and kubelet are omitted for clarity.}
+
+\end{figure}
+
+\subsection{Component Responsibilities}
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+\textbf{Component} & \textbf{Responsibility} \\
+\midrule
+API Server &
+Exposes the Kubernetes API and processes resource
+requests. \\
+
+etcd &
+Persists Kubernetes API resource state. \\
+
+Deployment Controller &
+Manages ReplicaSets, deployment revisions, and
+workload updates. \\
+
+ReplicaSet Controller &
+Maintains the intended number of matching Pods. \\
+
+Scheduler &
+Assigns unscheduled Pods to suitable nodes. \\
+
+Kubelet &
+Ensures assigned Pods and their containers run
+on a node. \\
+
+Container Runtime &
+Manages container execution and image operations. \\
+\bottomrule
+\end{tabularx}
+\caption{Responsibilities of relevant Kubernetes components.}
+\end{table}
+
+\section{Challenge 1: Namespace and Deployment Creation}
+
+\subsection{Procedure}
+
+A dedicated namespace was created to organize the
+resources associated with this demonstration.
+
+\begin{lstlisting}
+kubectl create namespace demo01
+
+kubectl get namespaces
+\end{lstlisting}
+
+An NGINX Deployment was then created within the
+namespace.
+
+\begin{lstlisting}
+kubectl create deployment web \
+    --image=nginx:1.27 \
+    --namespace=demo01
+
+kubectl get deployments --namespace=demo01
+
+kubectl get pods --namespace=demo01
+\end{lstlisting}
+
+The Deployment was initially configured with one
+replica.
+
+\subsection{Observed Result}
+
+\begin{lstlisting}
+NAME   READY   UP-TO-DATE   AVAILABLE
+web    1/1     1            1
+\end{lstlisting}
+
+The Deployment successfully created its initial
+ReplicaSet and Pod.
+
+The number of replicas was subsequently changed
+to three using the resource editor.
+
+\begin{lstlisting}
+kubectl edit deployment web \
+    --namespace=demo01
+\end{lstlisting}
+
+The relevant configuration was:
+
+\begin{lstlisting}
+spec:
+  replicas: 3
+\end{lstlisting}
+
+The updated state was verified.
+
+\begin{lstlisting}
+kubectl get deployment web \
+    --namespace=demo01
+\end{lstlisting}
+
+\begin{lstlisting}
+NAME   READY   UP-TO-DATE   AVAILABLE
+web    3/3     3            3
+\end{lstlisting}
+
+\subsection{Namespace Considerations}
+
+During the exercise, commands that omitted the
+namespace initially returned resource-not-found
+errors or indicated that no resources were present.
+
+This occurred because the active context was using
+the default namespace rather than \texttt{demo01}.
+
+Explicit namespace selection resolved the issue.
+
+\begin{lstlisting}
+kubectl get deployments -n demo01
+\end{lstlisting}
+
+Namespaces organize and scope Kubernetes resources.
+However, a namespace alone does not establish a
+complete security boundary. Additional controls,
+including RBAC and network policies, are required
+to restrict access and communication.
+
+\section{Challenge 2: Automated Pod Recovery}
+
+\subsection{Procedure}
+
+After verifying that three Pods were running,
+one Pod was intentionally deleted.
+
+\begin{lstlisting}
+kubectl get pods -n demo01
+
+kubectl delete pod web-69c6f74b8b-fz49r \
+    -n demo01
+
+kubectl get pods -n demo01
+\end{lstlisting}
+
+\subsection{Observed Result}
+
+Prior to deletion:
+
+\begin{lstlisting}
+NAME                   READY   STATUS
+web-69c6f74b8b-fz49r   1/1     Running
+web-69c6f74b8b-hhrsk   1/1     Running
+web-69c6f74b8b-z9jjn   1/1     Running
+\end{lstlisting}
+
+Following deletion:
+
+\begin{lstlisting}
+NAME                   READY   STATUS
+web-69c6f74b8b-grvvp   1/1     Running
+web-69c6f74b8b-hhrsk   1/1     Running
+web-69c6f74b8b-z9jjn   1/1     Running
+\end{lstlisting}
+
+The original Pod ending in \texttt{fz49r}
+was replaced by a newly created Pod ending
+in \texttt{grvvp}.
+
+The two other Pods remained operational.
+
+\subsection{Technical Explanation}
+
+The ReplicaSet controller detected that the number
+of matching active Pods was below the desired
+replica count.
+
+\[
+R_{\mathrm{desired}} = 3
+\]
+
+\[
+R_{\mathrm{observed}} = 2
+\]
+
+The difference was therefore:
+
+\[
+R_{\mathrm{desired}} -
+R_{\mathrm{observed}} = 1
+\]
+
+The ReplicaSet controller reconciled the discrepancy
+by creating one replacement Pod through the API.
+
+The scheduler assigned the replacement Pod to a
+node, after which the kubelet and container runtime
+started its container.
+
+The replacement received a new Pod identity.
+Its IP address could also differ from that of
+the deleted Pod.
+
+\subsection{Security and Reliability Implications}
+
+Automated replacement improves workload resilience
+when individual Pods are lost.
+
+However, self-healing does not automatically
+remediate vulnerable images, compromised
+configurations, or malicious workload definitions.
+A replacement Pod will ordinarily inherit the
+same application configuration as its predecessor.
+
+Security controls must therefore address both
+runtime behavior and the underlying desired state.
+
+\section{Challenge 3: Horizontal Scaling}
+
+\subsection{Procedure}
+
+The Deployment was scaled from three replicas
+to five replicas.
+
+\begin{lstlisting}
+kubectl scale deployment web \
+    -n demo01 --replicas=5
+
+kubectl get pods -n demo01
+\end{lstlisting}
+
+Five running Pods were observed.
+
+The workload was then scaled down to two replicas.
+
+\begin{lstlisting}
+kubectl scale deployment web \
+    -n demo01 --replicas=2
+
+kubectl get pods -n demo01
+\end{lstlisting}
+
+\subsection{Observed Result}
+
+\begin{lstlisting}
+NAME                   READY   STATUS
+web-69c6f74b8b-grvvp   1/1     Running
+web-69c6f74b8b-snt68   1/1     Running
+\end{lstlisting}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcc}
+\toprule
+\textbf{Operation} &
+\textbf{Desired Replicas} &
+\textbf{Observed Running Pods} \\
+\midrule
+Initial creation & 1 & 1 \\
+Manual scaling & 3 & 3 \\
+Scale up & 5 & 5 \\
+Scale down & 2 & 2 \\
+\bottomrule
+\end{tabular}
+\caption{Observed horizontal scaling operations.}
+\end{table}
+
+\subsection{Technical Explanation}
+
+Scaling modifies the Deployment's desired replica
+count rather than its Pod template.
+
+The Deployment controller adjusts the associated
+ReplicaSet, and the ReplicaSet controller creates
+or removes Pods as needed.
+
+Because the Pod template remains unchanged,
+a scaling operation does not ordinarily create
+a new ReplicaSet or deployment revision.
+
+This distinction is important when comparing
+horizontal scaling with application updates.
+
+\section{Challenge 4: Rolling Updates}
+
+\subsection{Procedure}
+
+The NGINX container image was updated from
+version 1.27 to version 1.28.
+
+\begin{lstlisting}
+kubectl set image deployment/web \
+    nginx=nginx:1.28 \
+    -n demo01
+\end{lstlisting}
+
+The rollout was monitored.
+
+\begin{lstlisting}
+kubectl rollout status deployment/web \
+    -n demo01
+
+kubectl describe deployment web -n demo01
+
+kubectl get replicasets -n demo01
+\end{lstlisting}
+
+\subsection{Observed Result}
+
+\begin{lstlisting}
+deployment "web" successfully rolled out
+\end{lstlisting}
+
+The Deployment reported two desired,
+two updated, and two available replicas.
+
+Two ReplicaSets were present:
+
+\begin{lstlisting}
+NAME             DESIRED   CURRENT   READY
+web-69c6f74b8b   0         0         0
+web-6f9bcdc979   2         2         2
+\end{lstlisting}
+
+The first ReplicaSet contained the previous
+Pod template. It was scaled to zero.
+
+The second ReplicaSet contained the updated
+Pod template and managed both running Pods.
+
+\subsection{RollingUpdate Strategy}
+
+The Deployment used the following settings:
+
+\begin{lstlisting}
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 25%
+    maxUnavailable: 25%
+\end{lstlisting}
+
+For a desired replica count of two,
+the maximum surge was:
+
+\[
+\left\lceil 2(0.25) \right\rceil = 1
+\]
+
+The maximum number of unavailable replicas was:
+
+\[
+\left\lfloor 2(0.25) \right\rfloor = 0
+\]
+
+The controller could therefore temporarily
+create one additional non-terminating Pod
+while maintaining the intended minimum
+availability of two replicas during the update.
+
+Terminating Pods can temporarily cause the
+total number of existing Pods to exceed
+this nominal limit.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lccc}
+\toprule
+\textbf{Stage} &
+\textbf{Old RS} &
+\textbf{New RS} &
+\textbf{Desired Total} \\
+\midrule
+Initial state & 2 & 0 & 2 \\
+Scale new RS up & 2 & 1 & 3 \\
+Scale old RS down & 1 & 1 & 2 \\
+Scale new RS up & 1 & 2 & 3 \\
+Final state & 0 & 2 & 2 \\
+\bottomrule
+\end{tabular}
+\caption{Rolling update sequence reconstructed
+from Deployment events. Values represent the
+ReplicaSet desired counts at each stage.}
+\end{table}
+
+The controller transitions the workload rather
+than immediately replacing every running Pod.
+
+\subsection{Revision History}
+
+Deployment revisions were inspected using:
+
+\begin{lstlisting}
+kubectl rollout history deployment/web \
+    -n demo01
+\end{lstlisting}
+
+\begin{lstlisting}
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+\end{lstlisting}
+
+Revision 1 corresponded to the original
+NGINX Pod template. Revision 2 corresponded
+to the updated template.
+
+The old ReplicaSet remained available as a
+record of its previous configuration, but
+its Pods were no longer running.
+
+\section{Challenge 5: Intentional Deployment Failure}
+
+\subsection{Procedure}
+
+To investigate Kubernetes behavior during
+an unsuccessful update, the Deployment
+was assigned an intentionally invalid
+NGINX image tag.
+
+\begin{lstlisting}
+kubectl set image deployment/web \
+    nginx=nginx:1000 \
+    -n demo01
+
+kubectl get deployments -n demo01
+
+kubectl get pods -n demo01
+\end{lstlisting}
+
+\subsection{Observed Result}
+
+\begin{lstlisting}
+NAME   READY   UP-TO-DATE   AVAILABLE
+web    2/2     1            2
+\end{lstlisting}
+
+The Pod state revealed the unsuccessful
+image deployment.
+
+\begin{lstlisting}
+NAME                   READY   STATUS
+web-5694d9d447-bx7mh   0/1     ImagePullBackOff
+web-6f9bcdc979-d25qx   1/1     Running
+web-6f9bcdc979-pm987   1/1     Running
+\end{lstlisting}
+
+The newly created Pod failed to obtain its
+configured container image.
+
+Both Pods associated with the previous
+working version remained running.
+
+\subsection{Failure Analysis}
+
+The status \texttt{ImagePullBackOff} indicates
+that the container image could not be pulled
+and Kubernetes is delaying subsequent retry
+attempts.
+
+This differs from \texttt{CrashLoopBackOff},
+which can occur when a container repeatedly
+starts and terminates.
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+\textbf{Status} & \textbf{Interpretation} \\
+\midrule
+ErrImagePull &
+An attempt to obtain the container image failed. \\
+
+ImagePullBackOff &
+Image retrieval has failed and further attempts
+are being delayed. \\
+
+CrashLoopBackOff &
+A container repeatedly terminates and its
+restart attempts are being delayed. \\
+\bottomrule
+\end{tabularx}
+\caption{Common container lifecycle failure states.}
+\end{table}
+
+Additional diagnostic commands include:
+
+\begin{lstlisting}
+kubectl describe pod <failed-pod> -n demo01
+
+kubectl get events -n demo01 \
+    --sort-by=.metadata.creationTimestamp
+
+kubectl describe deployment web -n demo01
+\end{lstlisting}
+
+The failed Pod's detailed events were not
+captured before rollback in the original
+exercise. Therefore, the registry's exact
+error message was not independently verified.
+
+The observed failure was consistent with
+the intentionally invalid image reference.
+
+\section{Challenge 6: Rollback Recovery}
+
+\subsection{Procedure}
+
+The Deployment was restored to its
+previous working configuration.
+
+\begin{lstlisting}
+kubectl rollout undo deployment/web \
+    -n demo01
+
+kubectl get pods -n demo01
+
+kubectl describe deployment web -n demo01
+\end{lstlisting}
+
+\subsection{Observed Result}
+
+\begin{lstlisting}
+deployment.apps/web rolled back
+\end{lstlisting}
+
+The two existing healthy Pods remained
+operational:
+
+\begin{lstlisting}
+NAME                   READY   STATUS
+web-6f9bcdc979-d25qx   1/1     Running
+web-6f9bcdc979-pm987   1/1     Running
+\end{lstlisting}
+
+The final Deployment configuration indicated:
+
+\begin{lstlisting}
+deployment.kubernetes.io/revision: 4
+
+Replicas:
+2 desired | 2 updated | 2 total |
+2 available | 0 unavailable
+
+Image: nginx:1.28
+\end{lstlisting}
+
+\subsection{Revision Behavior}
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\textwidth}{clX}
+\toprule
+\textbf{Revision} &
+\textbf{Image} &
+\textbf{Operation} \\
+\midrule
+1 & nginx:1.27 & Initial Deployment \\
+2 & nginx:1.28 & Successful rolling update \\
+3 & nginx:1000 & Unsuccessful image update \\
+4 & nginx:1.28 & Rollback to working template \\
+\bottomrule
+\end{tabularx}
+\caption{Deployment revision sequence.}
+\end{table}
+
+Revision 4 was observed in the final
+Deployment description. Revision 3 is
+inferred from the intervening template
+update and revision sequence.
+
+A rollback does not restore every property
+of a previous cluster state. It restores
+a previous Deployment Pod template.
+
+In this experiment, the ReplicaSet associated
+with the working image still maintained two
+healthy Pods. Kubernetes reused that ReplicaSet
+as the active version.
+
+\subsection{Availability Considerations}
+
+The unsuccessful rollout did not remove
+the two existing healthy Pods.
+
+This behavior was consistent with the
+configured rolling update strategy and
+a maximum unavailable replica count of zero
+for a two-replica Deployment.
+
+However, no Service, HTTP availability test,
+or application-level readiness probe was
+configured during this demonstration.
+
+The results establish observed workload
+availability, not a measured guarantee
+of uninterrupted application traffic.
+
+\section{Troubleshooting and Command Corrections}
+
+Several command-line errors were encountered
+and corrected during the exercise.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{XX}
+\toprule
+\textbf{Incorrect Usage} &
+\textbf{Correct Usage} \\
+\midrule
+\texttt{kubectl view deployment web} &
+\texttt{kubectl describe deployment web} \\[4pt]
+
+\texttt{kubectl get po --demo01} &
+\texttt{kubectl get po -n demo01} \\[4pt]
+
+\texttt{kubectl set image ... --image=nginx:1.28} &
+\texttt{kubectl set image deployment/web nginx=nginx:1.28} \\[4pt]
+
+\texttt{kubectl rollour history ...} &
+\texttt{kubectl rollout history ...} \\[4pt]
+
+Omitting a required namespace &
+Explicitly selecting \texttt{-n demo01} \\
+\bottomrule
+\end{tabularx}
+\caption{Representative command corrections.}
+\end{table}
+
+An initial interactive edit was also rejected
+by the API server. The exact invalid field
+was not recorded, so the reason for the
+validation failure was not determined.
+
+These errors reinforced the importance of
+resource scope, API validation, command syntax,
+and inspection of the current cluster state.
+
+\section{Conceptual Review}
+
+\subsection*{Question 1}
+
+\textbf{Which component is responsible for replacing
+a deleted Pod managed by a Deployment?}
+
+The ReplicaSet controller creates a replacement
+Pod when the observed number of matching Pods
+falls below its intended replica count.
+
+The kubelet is responsible for running assigned
+Pods and managing their containers on a node.
+
+\subsection*{Question 2}
+
+\textbf{Why does Kubernetes replace a deleted Pod?}
+
+The resource's desired state has not changed.
+If three replicas are requested and only two
+remain, the controller attempts to create
+one additional Pod.
+
+\subsection*{Question 3}
+
+\textbf{Does a replacement Pod retain the same
+IP address?}
+
+Not necessarily. Replacement Pods receive
+new identities and may receive different
+IP addresses.
+
+A standard ClusterIP Service provides a
+stable virtual address for accessing a
+changing set of matching backend Pods.
+
+\subsection*{Question 4}
+
+\textbf{Why did the other Pods remain operational
+when one Pod was deleted?}
+
+The deletion targeted one specific Pod.
+The remaining Pods were separate Kubernetes
+resources and continued operating.
+
+\subsection*{Question 5}
+
+\textbf{Why does scaling not create a new ReplicaSet?}
+
+Scaling changes the desired replica count,
+not the Pod template.
+
+The existing ReplicaSet can therefore be
+adjusted without introducing a new application
+revision.
+
+\subsection*{Question 6}
+
+\textbf{Why does changing the container image
+create a new ReplicaSet?}
+
+The image reference is part of the Pod
+template. Modifying that template requires
+the Deployment controller to manage a
+different workload configuration.
+
+\subsection*{Question 7}
+
+\textbf{Why is the previous ReplicaSet retained?}
+
+Retaining previous ReplicaSets preserves
+earlier Pod templates that can be used for
+rollback, subject to revision history limits.
+
+Previous ReplicaSets normally have zero
+replicas after a successful rollout.
+
+\subsection*{Question 8}
+
+\textbf{How do rolling updates reduce downtime?}
+
+They gradually introduce updated Pods and
+remove older Pods according to availability
+and surge constraints.
+
+Application-level readiness checks and
+appropriate traffic routing are also
+necessary for dependable service availability.
+
+\subsection*{Question 9}
+
+\textbf{What is the difference between ErrImagePull
+and ImagePullBackOff?}
+
+ErrImagePull identifies a failed image retrieval
+attempt. ImagePullBackOff indicates that
+Kubernetes is delaying retries after unsuccessful
+image retrieval.
+
+Neither status indicates that the image was
+successfully downloaded.
+
+\subsection*{Question 10}
+
+\textbf{Does Kubernetes automatically roll back
+a failed Deployment?}
+
+A standard Deployment does not automatically
+restore a previous revision when an update fails.
+
+It may report that progress has stalled.
+An operator or external deployment automation
+can initiate a rollback.
+
+\subsection*{Question 11}
+
+\textbf{Why did the healthy Pods survive
+the unsuccessful rollout?}
+
+With two desired replicas and a maximum
+unavailable percentage of 25\%, rounding
+produced a limit of zero unavailable replicas.
+
+The new Pod did not become available, so
+the controller did not scale down the two
+healthy replicas during the observed update.
+
+\subsection*{Question 12}
+
+\textbf{Why were the healthy Pods not restarted
+following the rollback?}
+
+The previous working ReplicaSet still existed
+and already maintained two healthy Pods.
+
+Restoring its Pod template allowed Kubernetes
+to continue using those Pods without requiring
+their replacement.
+
+\subsection*{Question 13}
+
+\textbf{Does a Running Pod guarantee that an
+application is functioning correctly?}
+
+No. Running describes the Pod's lifecycle
+state, not necessarily the health of the
+application inside the container.
+
+Readiness probes, liveness probes, logs,
+metrics, and application-level tests provide
+additional evidence.
+
+\subsection*{Question 14}
+
+\textbf{Why did the rollback produce revision 4
+instead of returning to revision 2?}
+
+The rollback was itself a new Deployment
+template update.
+
+Although the configuration corresponded
+to a previous working revision, the Deployment
+continued forward through its revision history.
+
+\section{Security Engineering Implications}
+
+Although this demonstration primarily focused
+on Kubernetes operational fundamentals,
+the observed behavior has several direct
+security implications.
+
+\begin{enumerate}
+    \item \textbf{Availability:} Replica management
+    and controlled updates can improve resilience
+    against individual workload failures.
+
+    \item \textbf{Controlled remediation:} Vulnerable
+    container images can be replaced through
+    rolling updates rather than complete workload
+    shutdowns.
+
+    \item \textbf{Software supply chain:} Container
+    images should be scanned, obtained from trusted
+    registries, and pinned by digest when appropriate.
+
+    \item \textbf{Rollback safety:} Restoring an older
+    version may also restore previously identified
+    vulnerabilities. Revision recovery should
+    incorporate security considerations.
+
+    \item \textbf{Access control:} Deployment modification,
+    scaling, and deletion permissions should be
+    restricted through Kubernetes RBAC.
+
+    \item \textbf{Observability:} Deployment events,
+    workload metrics, and API audit records provide
+    evidence for identifying operational failures
+    and investigating unexpected changes.
+\end{enumerate}
+
+The ability to operate Kubernetes workloads
+reliably is a prerequisite for developing
+effective security controls around them.
+
+\section{Limitations and Future Work}
+
+This demonstration did not evaluate:
+
+\begin{itemize}
+    \item Application-level availability under traffic.
+    \item Kubernetes Services and endpoint management.
+    \item Readiness, liveness, and startup probes.
+    \item Persistent storage and stateful workloads.
+    \item Production-grade deployment monitoring.
+    \item RBAC enforcement and admission policies.
+    \item Network isolation between workloads.
+    \item Container image scanning or signature verification.
+\end{itemize}
+
+These topics represent opportunities for
+subsequent demonstrations.
+
+The accompanying YAML manifest and shell script
+are reproducible versions of the laboratory
+procedure. They were prepared from the recorded
+exercise rather than executed independently
+against the original cluster.
+
+\section{Conclusion}
+
+This demonstration explored how Kubernetes
+maintains application workloads using its
+declarative controller architecture.
+
+Through intentional Pod deletion, scaling,
+application updates, image deployment failure,
+and rollback recovery, the exercise illustrated
+the distinction between desired configuration
+and observed cluster state.
+
+The successful recovery from an unsuccessful
+image deployment demonstrated how Kubernetes
+can preserve running replicas during a
+controlled update.
+
+These foundational operations support more
+advanced investigations into Kubernetes
+networking, workload hardening, access
+control, and infrastructure security.
+
+\section*{References}
+
+\begin{enumerate}
+    \item Kubernetes Documentation,
+    \textit{Deployments}.\\
+    \url{https://kubernetes.io/docs/concepts/workloads/controllers/deployment/}
+
+    \item Kubernetes Documentation,
+    \textit{ReplicaSet}.\\
+    \url{https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/}
+
+    \item Kubernetes Documentation,
+    \textit{Images}.\\
+    \url{https://kubernetes.io/docs/concepts/containers/images/}
+
+    \item Kubernetes Documentation,
+    \textit{Kubernetes Components}.\\
+    \url{https://kubernetes.io/docs/concepts/overview/components/}
+
+    \item Kubernetes Documentation,
+    \textit{Services}.\\
+    \url{https://kubernetes.io/docs/concepts/services-networking/service/}
+\end{enumerate}
+
+\end{document}
