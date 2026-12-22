@@ -320,11 +320,10 @@ event details were not recorded during the original exercise.
 The accompanying script and manifest were prepared from the
 recorded practical session and have not been independently
 executed as a complete automated workflow.
-
 ## Technical Documentation
 
-- [Technical Writeup (PDF)](technical-writeup.pdf)
-- [LaTeX Source](technical-writeup.tex)
+- [Technical Writeup (PDF)](demo01_technical_writeup.pdf)
+- [LaTeX Source](demo01-technical-writeup.tex)
 - [Deployment Manifest](deployment.yaml)
 - [Demonstration Script](commands.sh)
 
