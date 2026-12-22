@@ -12,7 +12,7 @@ Each demonstration will include:
 
 ## Planned Demonstrations
 
-- [ ] Deployments, scaling, and rollbacks
+- [x] Deployments, scaling, and rollbacks
 - [ ] Services and DNS
 - [ ] NetworkPolicies
 - [ ] RBAC and ServiceAccounts
