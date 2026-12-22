@@ -14,7 +14,7 @@ Each demonstration will include:
 
 - [x] Deployments, scaling, and rollbacks
 - [x] Services and DNS
-- [x] NetworkPolicies
+- [ ] NetworkPolicies
 - [ ] RBAC and ServiceAccounts
 - [ ] Secrets management
 - [ ] Container hardening
