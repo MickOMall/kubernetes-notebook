@@ -33,6 +33,8 @@ A continuously evolving technical notebook documenting my study of Kubernetes, c
 | Demo | Topic | Status |
 |---|---|---|
 | 01 | [Deployments, Scaling, and Rollbacks](demos/01-deployments-scaling-rollbacks) | Complete |
+| 02 | [Services, DNS, and Networking](demos/02-services-networking) | Complete |
+
 
 ## Project Status
 
