@@ -1,0 +1,594 @@
+
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{listings}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{parskip}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    columns=fullflexible
+}
+
+\title{Kubernetes Practical Demonstrations\\
+\large Demo 03: NetworkPolicies and Network Segmentation}
+\author{Michael O'Malley}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\section{Overview}
+
+This demonstration explores Kubernetes network security
+through the implementation of default-deny ingress and
+egress policies, label-based access restrictions, DNS
+exceptions, and least-privilege network segmentation.
+
+The objective is to establish a restrictive networking
+environment in which application connectivity is explicitly
+authorized rather than permitted by default.
+
+\section{Environment}
+
+\begin{itemize}
+    \item Killercoda Kubernetes Sandbox
+    \item Two-node Kubernetes cluster
+    \item Cilium CNI
+    \item CoreDNS
+    \item Nginx
+    \item BusyBox
+\end{itemize}
+
+\section{Objectives}
+
+\begin{itemize}
+    \item Demonstrate default Pod-to-Pod connectivity.
+    \item Implement default-deny ingress policies.
+    \item Restrict backend access using Pod labels.
+    \item Investigate label-based access control weaknesses.
+    \item Implement default-deny egress policies.
+    \item Restore DNS through explicit exceptions.
+    \item Implement least-privilege network segmentation.
+    \item Verify NetworkPolicy enforcement.
+\end{itemize}
+
+\section{Environment Setup}
+
+A dedicated namespace was created to organize the
+resources used throughout the demonstration.
+
+\begin{lstlisting}
+kubectl create namespace demo-03
+
+kubectl config set-context \
+  --current --namespace=demo-03
+\end{lstlisting}
+
+Three Pods were created to simulate a backend application,
+an authorized client, and an unauthorized client.
+
+\begin{lstlisting}
+kubectl run backend \
+  --image=nginx \
+  --labels="app=backend"
+
+kubectl run trusted \
+  --image=busybox:1.36 \
+  --labels="access=trusted" -- sleep 3600
+
+kubectl run untrusted \
+  --image=busybox:1.36 \
+  --labels="access=untrusted" -- sleep 3600
+\end{lstlisting}
+
+The backend application was exposed through a
+ClusterIP Service.
+
+\begin{lstlisting}
+kubectl expose pod backend \
+  --name=backend-service \
+  --port=80 \
+  --target-port=80
+
+kubectl get pods --show-labels
+kubectl get svc
+\end{lstlisting}
+
+\subsection{Workload Configuration}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Pod & Label & Purpose \\
+\midrule
+backend & app=backend & Protected application \\
+trusted & access=trusted & Authorized client \\
+untrusted & access=untrusted & Unauthorized client \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Baseline Connectivity}
+
+Before implementing NetworkPolicies, connectivity was
+tested from both client Pods.
+
+\begin{lstlisting}
+kubectl exec trusted -- \
+  wget -T 5 -qO- http://backend-service
+
+kubectl exec untrusted -- \
+  wget -T 5 -qO- http://backend-service
+\end{lstlisting}
+
+Both clients were initially able to communicate with
+the backend application.
+
+Kubernetes permits Pod-to-Pod communication by default.
+Namespaces and labels provide organizational mechanisms
+but do not independently enforce network isolation.
+
+\section{Default-Deny Ingress}
+
+A default-deny ingress policy was created to establish
+network isolation for all Pods within the namespace.
+
+\subsection{Policy Manifest}
+
+\begin{lstlisting}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+\end{lstlisting}
+
+The empty Pod selector selects all Pods within the
+namespace. Because no ingress rules are defined,
+the policy permits no incoming connections to
+the selected Pods, subject to Kubernetes networking
+exceptions.
+
+\subsection{Implementation}
+
+\begin{lstlisting}
+kubectl apply -f default-deny-ingress.yaml
+
+kubectl get netpol
+
+kubectl describe netpol default-deny-ingress
+\end{lstlisting}
+
+\subsection{Verification}
+
+\begin{lstlisting}
+kubectl exec trusted -- \
+  wget -T 5 -qO- http://backend-service
+
+kubectl exec untrusted -- \
+  wget -T 5 -qO- http://backend-service
+\end{lstlisting}
+
+Both clients were blocked from accessing the backend,
+demonstrating successful ingress isolation.
+
+\section{Selective Ingress Access}
+
+A second NetworkPolicy was created to permit
+connections from trusted Pods to the backend
+application on TCP port 80.
+
+\subsection{Policy Manifest}
+
+\begin{lstlisting}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-trusted
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              access: trusted
+      ports:
+        - protocol: TCP
+          port: 80
+\end{lstlisting}
+
+The primary Pod selector identifies the protected
+backend workload. The ingress source selector
+identifies Pods authorized to initiate connections.
+
+\subsection{Implementation and Verification}
+
+\begin{lstlisting}
+kubectl apply -f allow-trusted.yaml
+
+kubectl exec trusted -- \
+  wget -T 5 -qO- http://backend-service
+
+kubectl exec untrusted -- \
+  wget -T 5 -qO- http://backend-service
+\end{lstlisting}
+
+The trusted client successfully accessed the backend.
+The untrusted client remained blocked.
+
+\subsection{Additive Policy Evaluation}
+
+Kubernetes NetworkPolicies are additive rather than
+sequential. Unlike traditional firewall access control
+lists, policies are not evaluated using a top-down
+first-match approach.
+
+The permitted traffic is determined by the combined
+allow rules of all applicable NetworkPolicies.
+
+The default-deny policy establishes isolation, while
+the allow-trusted policy explicitly permits authorized
+connections.
+
+\section{Label-Based Access Control Experiment}
+
+An experiment was conducted to investigate the
+security implications of label-based access control.
+
+The untrusted Pod was temporarily assigned a label
+matching the trusted ingress selector.
+
+\begin{lstlisting}
+kubectl label pod untrusted \
+  access=trusted --overwrite
+
+kubectl get pods --show-labels
+
+kubectl exec untrusted -- \
+  wget -T 5 -qO- http://backend-service
+\end{lstlisting}
+
+The previously unauthorized Pod successfully accessed
+the protected backend application.
+
+The original label was then restored.
+
+\begin{lstlisting}
+kubectl label pod untrusted \
+  access=untrusted --overwrite
+
+kubectl exec untrusted -- \
+  wget -T 5 -qO- http://backend-service
+\end{lstlisting}
+
+Backend access was blocked again.
+
+\subsection{Security Implications}
+
+NetworkPolicies depend on workload labels to
+determine permitted communication.
+
+If an unauthorized user can create workloads or
+modify labels used by NetworkPolicies, that user
+may be able to obtain unintended network access.
+
+RBAC should restrict workload creation and modification.
+Admission controls can additionally enforce restrictions
+on security-sensitive labels.
+
+This experiment demonstrates the relationship between
+network security and Kubernetes API authorization.
+
+\section{Default-Deny Egress}
+
+A default-deny egress policy was created to restrict
+outbound connections from Pods within the namespace.
+
+\subsection{Policy Manifest}
+
+\begin{lstlisting}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+\end{lstlisting}
+
+\subsection{Implementation}
+
+\begin{lstlisting}
+kubectl apply -f default-deny-egress.yaml
+
+kubectl get netpol
+\end{lstlisting}
+
+\subsection{Connectivity Testing}
+
+\begin{lstlisting}
+kubectl exec trusted -- \
+  wget -T 5 -qO- http://backend-service
+
+kubectl exec trusted -- \
+  nslookup backend-service
+\end{lstlisting}
+
+The default-deny egress policy restricts application
+connections and DNS queries.
+
+When the source Pod is isolated for egress and the
+destination Pod is isolated for ingress, both directions
+must permit the connection.
+
+\subsection{Security Implications}
+
+Egress restrictions can reduce opportunities for:
+
+\begin{itemize}
+    \item Data exfiltration.
+    \item Command-and-control communication.
+    \item Unauthorized external connections.
+    \item Lateral movement between workloads.
+\end{itemize}
+
+These restrictions help contain compromised workloads
+but do not guarantee that exfiltration is impossible,
+particularly through explicitly permitted channels.
+
+\section{DNS Egress Exception}
+
+DNS resolution requires outbound communication
+with DNS infrastructure.
+
+A NetworkPolicy was created to permit DNS traffic
+to CoreDNS Pods in the kube-system namespace.
+
+\subsection{Policy Manifest}
+
+\begin{lstlisting}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+\end{lstlisting}
+
+The namespace selector restricts the destination
+namespace, while the Pod selector identifies
+CoreDNS workloads within that namespace.
+
+Both selectors appear within the same destination
+entry and therefore must match.
+
+DNS typically uses UDP port 53. TCP port 53
+is also required for scenarios such as truncated
+DNS responses and larger exchanges.
+
+\subsection{Implementation and Verification}
+
+\begin{lstlisting}
+kubectl get pods -n kube-system \
+  -l k8s-app=kube-dns
+
+kubectl apply -f allow-dns.yaml
+
+kubectl exec trusted -- \
+  nslookup backend-service
+
+kubectl exec trusted -- \
+  wget -T 5 -qO- http://backend-service
+\end{lstlisting}
+
+DNS connectivity was restored while backend HTTP
+connectivity remained restricted.
+
+\section{Selective Egress Access}
+
+A final NetworkPolicy was created to permit trusted
+clients to initiate connections to the backend
+application on TCP port 80.
+
+\subsection{Policy Manifest}
+
+\begin{lstlisting}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-trusted-egress
+spec:
+  podSelector:
+    matchLabels:
+      access: trusted
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: backend
+      ports:
+        - protocol: TCP
+          port: 80
+\end{lstlisting}
+
+\subsection{Implementation and Verification}
+
+\begin{lstlisting}
+kubectl apply -f allow-trusted-egress.yaml
+
+kubectl exec trusted -- \
+  wget -T 5 -qO- http://backend-service
+
+kubectl exec untrusted -- \
+  wget -T 5 -qO- http://backend-service
+\end{lstlisting}
+
+The trusted client regained access to the backend.
+The untrusted client remained blocked.
+
+Both the ingress and egress requirements for
+authorized application traffic were satisfied.
+
+\section{Final Security Configuration}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Traffic & Result \\
+\midrule
+Trusted to Backend TCP 80 & Allowed \\
+Untrusted to Backend TCP 80 & Denied \\
+Trusted to CoreDNS & Allowed \\
+Untrusted to CoreDNS & Allowed \\
+Other ordinary Pod egress & Denied by policy \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The resulting configuration establishes a default-deny,
+explicit-allow networking model for ordinary Pod traffic.
+
+\section{NetworkPolicy Enforcement}
+
+The Kubernetes API server accepts and stores
+NetworkPolicy resources. However, the networking
+implementation is responsible for enforcing
+the associated traffic restrictions.
+
+In this environment, Cilium provides networking
+and NetworkPolicy enforcement using eBPF.
+
+Creating NetworkPolicy resources without a compatible
+networking implementation does not independently
+enforce network isolation.
+
+\section{Security Considerations}
+
+\begin{itemize}
+
+    \item NetworkPolicies are additive and do not
+    follow sequential firewall rule evaluation.
+
+    \item Default-deny policies establish a foundation
+    for least-privilege network segmentation.
+
+    \item Both applicable ingress and egress policies
+    must permit a connection.
+
+    \item Label-based access control depends on
+    secure workload creation and modification.
+
+    \item RBAC and admission controls can help
+    prevent unauthorized workload label changes.
+
+    \item Egress restrictions reduce opportunities
+    for data exfiltration and command-and-control
+    communication.
+
+    \item DNS exceptions should be restricted
+    to approved DNS infrastructure.
+
+    \item NetworkPolicies provide traffic filtering,
+    not encryption or application-level authentication.
+
+    \item Network segmentation should be combined
+    with additional defense-in-depth controls.
+
+\end{itemize}
+
+\section{Key Takeaways}
+
+\begin{itemize}
+    \item Kubernetes permits Pod communication
+    by default.
+
+    \item Namespaces do not automatically establish
+    network isolation.
+
+    \item NetworkPolicies restrict traffic through
+    workload selectors and explicit allow rules.
+
+    \item Cilium enforces network restrictions
+    in the networking data plane.
+
+    \item Workload labels can influence network
+    access privileges.
+
+    \item DNS connectivity must be explicitly
+    permitted in restricted egress environments.
+
+    \item Default-deny ingress and egress policies
+    support least-privilege networking.
+\end{itemize}
+
+\section{Limitations}
+
+This demonstration tested application connectivity
+within a single namespace and used a namespace
+selector to permit DNS communication with CoreDNS.
+
+Cross-namespace application isolation, encrypted
+traffic, and comprehensive exfiltration prevention
+were not independently tested.
+
+The final traffic configuration describes ordinary
+Pod traffic and does not imply that every Kubernetes
+networking exception has been eliminated.
+
+\section{Cleanup}
+
+\begin{lstlisting}
+kubectl config set-context \
+  --current --namespace=default
+
+kubectl delete namespace demo-03
+\end{lstlisting}
+
+\section{Conclusion}
+
+This demonstration successfully implemented and
+tested Kubernetes NetworkPolicies through default-deny
+ingress and egress restrictions, selective application
+access, and DNS exceptions.
+
+The label modification experiment demonstrated the
+importance of combining network segmentation with
+workload authorization and admission controls.
+
+These implementations establish a foundation for
+least-privilege networking, workload isolation,
+and defense-in-depth security within Kubernetes
+environments.
+
+\end{document}
