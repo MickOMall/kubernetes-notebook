@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api-client
+  namespace: demo04
+spec:
+  serviceAccountName: pod-reader
+  containers:
+    - name: client
+      image: curlimages/curl:8.12.1
+      command: ["sleep", "3600"]
