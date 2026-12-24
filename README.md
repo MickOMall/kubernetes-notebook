@@ -35,6 +35,7 @@ A continuously evolving technical notebook documenting my study of Kubernetes, c
 | 01 | [Deployments, Scaling, and Rollbacks](demos/01-deployments-scaling-rollbacks) | Complete |
 | 02 | [Services, DNS, and Networking](demos/02-services-networking) | Complete |
 | 03 | [NetworkPolicies and Network Segmentation](demos/03-network-policies-segmentation) | Complete |
+| 04 | [RBAC and ServiceAccounts](demos/04-rbac-serviceaccounts) | Complete |
 ## Project Status
 
 This is an ongoing personal learning project. The notebook covers foundational and intermediate concepts, with practical demonstrations being added over time.
