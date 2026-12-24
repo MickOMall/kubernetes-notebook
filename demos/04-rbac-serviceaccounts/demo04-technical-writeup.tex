@@ -1,0 +1,949 @@
+
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{listings}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{parskip}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    columns=fullflexible
+}
+
+\title{Kubernetes Practical Demonstrations\\
+\large Demo 04: RBAC and ServiceAccounts}
+\author{Michael O'Malley}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\section{Overview}
+
+This demonstration explores Kubernetes API security
+through Role-Based Access Control (RBAC),
+ServiceAccounts, namespace-scoped authorization,
+credential management, and privilege revocation.
+
+The objective is to establish and verify least-privilege
+access to the Kubernetes API while demonstrating
+the security implications of excessive permissions
+and unnecessary credential exposure.
+
+\section{Environment}
+
+\begin{itemize}
+    \item Killercoda Kubernetes Sandbox
+    \item Two-node Kubernetes cluster
+    \item Kubernetes RBAC
+    \item Nginx
+    \item curl container image
+\end{itemize}
+
+\section{Objectives}
+
+\begin{itemize}
+    \item Understand authentication and authorization.
+    \item Create and configure ServiceAccounts.
+    \item Implement Roles and RoleBindings.
+    \item Verify permitted and prohibited API operations.
+    \item Demonstrate namespace-scoped authorization.
+    \item Authenticate directly to the Kubernetes API.
+    \item Reduce ServiceAccount credential exposure.
+    \item Implement ClusterRoles and ClusterRoleBindings.
+    \item Demonstrate privilege expansion and revocation.
+\end{itemize}
+
+\section{Authentication and Authorization}
+
+Authentication verifies the identity of a user,
+workload, or other client interacting with the
+Kubernetes API.
+
+Authorization determines whether the authenticated
+identity is permitted to perform a requested operation.
+
+Kubernetes RBAC provides authorization through
+permission definitions and bindings.
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Resource & Purpose \\
+\midrule
+ServiceAccount & Workload identity \\
+Role & Namespace-scoped permission definition \\
+RoleBinding & Namespace-scoped permission grant \\
+ClusterRole & Cluster-level permission definition \\
+ClusterRoleBinding & Cluster-wide permission grant \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+RBAC controls Kubernetes API operations, whereas
+NetworkPolicies control network communication.
+These mechanisms provide complementary layers
+of security.
+
+\section{Environment Setup}
+
+A dedicated namespace was created to organize
+the demonstration resources.
+
+\begin{lstlisting}
+kubectl create namespace demo04
+
+kubectl config set-context \
+  --current --namespace=demo04
+\end{lstlisting}
+
+An Nginx Deployment was created with two replicas
+to provide resources for authorization testing.
+
+\begin{lstlisting}
+kubectl create deployment web \
+  --image=nginx --replicas=2
+
+kubectl get pods
+\end{lstlisting}
+
+\section{ServiceAccount Creation}
+
+A dedicated ServiceAccount was created to represent
+a workload requiring read-only access to Pods.
+
+\begin{lstlisting}
+kubectl create sa pod-reader
+
+kubectl get sa
+
+kubectl describe sa pod-reader
+\end{lstlisting}
+
+The ServiceAccount identity is represented as:
+
+\begin{lstlisting}
+system:serviceaccount:demo04:pod-reader
+\end{lstlisting}
+
+Creating a ServiceAccount establishes an identity
+but does not independently grant permission
+to manage Pods.
+
+\section{Baseline Authorization}
+
+The ServiceAccount's initial permissions were
+examined using authorization review requests.
+
+\begin{lstlisting}
+kubectl auth can-i get pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+
+kubectl auth can-i delete pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+\end{lstlisting}
+
+Without additional permission grants, the expected
+response for each operation is no.
+
+The impersonation flag allows an authorized
+administrator to evaluate permissions under
+another identity.
+
+\section{Role Creation}
+
+A Role was created to define read-only Pod
+permissions within the demo04 namespace.
+
+\subsection{Role Manifest}
+
+\begin{lstlisting}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pod-reader
+  namespace: demo04
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+\end{lstlisting}
+
+The empty API group identifies the core Kubernetes
+API group.
+
+The resources field identifies the Kubernetes
+resources controlled by the Role.
+
+The verbs field specifies permitted API operations.
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Verb & Purpose \\
+\midrule
+get & Retrieve an individual resource \\
+list & Retrieve a collection of resources \\
+watch & Receive resource change notifications \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Modification verbs such as create, update, patch,
+and delete were intentionally excluded.
+
+\subsection{Implementation}
+
+\begin{lstlisting}
+kubectl apply -f pod-reader-role.yaml
+
+kubectl get roles
+
+kubectl describe role pod-reader
+\end{lstlisting}
+
+Creating the Role does not independently grant
+permissions to the ServiceAccount.
+
+\section{RoleBinding Creation}
+
+A RoleBinding was created to associate the
+ServiceAccount with the read-only Role.
+
+\subsection{RoleBinding Manifest}
+
+\begin{lstlisting}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pod-reader-binding
+  namespace: demo04
+subjects:
+  - kind: ServiceAccount
+    name: pod-reader
+    namespace: demo04
+roleRef:
+  kind: Role
+  name: pod-reader
+  apiGroup: rbac.authorization.k8s.io
+\end{lstlisting}
+
+The subjects field identifies the identity receiving
+the permissions.
+
+The roleRef field identifies the permission
+definition being granted.
+
+\subsection{Implementation}
+
+\begin{lstlisting}
+kubectl apply -f pod-reader-binding.yaml
+
+kubectl get rolebindings
+\end{lstlisting}
+
+The ServiceAccount now receives the read-only
+Pod permissions defined by the Role within demo04.
+
+\section{Authorization Verification}
+
+The ServiceAccount's permissions were examined
+after creating the RoleBinding.
+
+\begin{lstlisting}
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+
+kubectl auth can-i get pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+
+kubectl auth can-i watch pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+
+kubectl auth can-i delete pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+
+kubectl auth can-i patch pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+
+kubectl auth can-i create pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+
+kubectl auth can-i get secrets \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+\end{lstlisting}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Operation & Authorization \\
+\midrule
+Get Pods & Allowed \\
+List Pods & Allowed \\
+Watch Pods & Allowed \\
+Delete Pods & Denied \\
+Patch Pods & Denied \\
+Create Pods & Denied \\
+Read Secrets & Denied \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The configuration establishes least-privilege
+access by granting only the required Pod
+read operations.
+
+\section{Actual API Operations}
+
+Authorization review requests determine whether
+an operation is permitted without performing
+the operation itself.
+
+Actual API operations were also used to
+demonstrate the effects of RBAC.
+
+\subsection{Authorized Request}
+
+\begin{lstlisting}
+kubectl get pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+\end{lstlisting}
+
+\subsection{Unauthorized Secret Retrieval}
+
+\begin{lstlisting}
+kubectl get secrets \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+\end{lstlisting}
+
+\subsection{Unauthorized Label Modification}
+
+\begin{lstlisting}
+kubectl label pod --all \
+  access=trusted --overwrite \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+\end{lstlisting}
+
+The read-only permission configuration permits
+Pod retrieval but prohibits Secret retrieval
+and Pod label modifications.
+
+This experiment connects directly to Demo 03,
+where changing workload labels affected
+NetworkPolicy authorization.
+
+Restricting workload modification through RBAC
+helps protect label-based network access controls.
+
+\section{Namespace-Scoped Authorization}
+
+The RoleBinding grants permissions only within
+the demo04 namespace.
+
+Authorization checks were used to examine
+access outside the namespace.
+
+\begin{lstlisting}
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n default
+
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n kube-system
+
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  --all-namespaces
+\end{lstlisting}
+
+The expected result for each request is no,
+assuming no additional permission grants exist.
+
+Namespace-scoped authorization reduces the
+potential blast radius of compromised identities.
+
+\section{ServiceAccount Authentication}
+
+A client Pod was created to authenticate directly
+to the Kubernetes API using its assigned
+ServiceAccount credentials.
+
+\subsection{Client Pod Manifest}
+
+\begin{lstlisting}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api-client
+  namespace: demo04
+spec:
+  serviceAccountName: pod-reader
+  containers:
+    - name: client
+      image: curlimages/curl:8.12.1
+      command: ["sleep", "3600"]
+\end{lstlisting}
+
+\subsection{Implementation}
+
+\begin{lstlisting}
+kubectl apply -f api-client.yaml
+
+kubectl get pod api-client -n demo04 \
+  -o jsonpath='{.spec.serviceAccountName}'
+
+kubectl exec -it api-client -n demo04 -- sh
+\end{lstlisting}
+
+\subsection{Mounted Credentials}
+
+The ServiceAccount credential directory was
+examined from inside the container.
+
+\begin{lstlisting}
+ls -l /var/run/secrets/kubernetes.io/serviceaccount/
+\end{lstlisting}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+File & Purpose \\
+\midrule
+token & API authentication credential \\
+ca.crt & API server certificate verification \\
+namespace & Associated namespace information \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Modern Kubernetes clusters typically provide
+projected ServiceAccount tokens with limited
+lifetimes and automatic rotation.
+
+A compromised workload may expose its mounted
+credentials to an attacker.
+
+\section{Direct Kubernetes API Requests}
+
+Shell variables were initialized inside
+the client container.
+
+\begin{lstlisting}
+TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+
+CA=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+
+API=https://kubernetes.default.svc
+\end{lstlisting}
+
+Actual token values are intentionally excluded
+from this documentation.
+
+\subsection{Authorized Pod Retrieval}
+
+\begin{lstlisting}
+curl --cacert "$CA" \
+  -H "Authorization: Bearer $TOKEN" \
+  "$API/api/v1/namespaces/demo04/pods"
+\end{lstlisting}
+
+The request successfully returned a JSON
+representation of the Pods within demo04.
+
+The ServiceAccount authenticated successfully
+and possessed the required list permission.
+
+\subsection{Unauthorized Secret Retrieval}
+
+\begin{lstlisting}
+curl --cacert "$CA" \
+  -H "Authorization: Bearer $TOKEN" \
+  "$API/api/v1/namespaces/demo04/secrets"
+\end{lstlisting}
+
+The request returned HTTP 403 Forbidden because
+the ServiceAccount lacked permission to list Secrets.
+
+\subsection{Authentication and Authorization Errors}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+HTTP Status & Meaning \\
+\midrule
+200 OK & Successful request \\
+401 Unauthorized & Authentication failure \\
+403 Forbidden & Authorization failure \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+A valid authentication credential does not imply
+permission to perform every API operation.
+
+\subsection{TLS Certificate Verification}
+
+The curl command used the mounted CA certificate
+to verify the API server's TLS certificate.
+
+Disabling certificate verification through the
+insecure curl option would expose the connection
+to potential man-in-the-middle attacks.
+
+Internal cluster communication should not be
+considered inherently trustworthy.
+
+\subsection{Troubleshooting}
+
+An initial curl request failed because the
+CA shell variable was empty.
+
+The required variables were initialized again
+inside the active container shell.
+
+\begin{lstlisting}
+echo "$CA"
+
+echo "$API"
+
+echo "${#TOKEN}"
+\end{lstlisting}
+
+The final command verifies the token length
+without displaying the credential itself.
+
+After initializing the variables, the authorized
+and unauthorized API requests behaved as expected.
+
+\section{ServiceAccount Token Hardening}
+
+A second client Pod was configured to disable
+automatic ServiceAccount token mounting.
+
+\subsection{Hardened Pod Manifest}
+
+\begin{lstlisting}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api-client-hardened
+  namespace: demo04
+spec:
+  serviceAccountName: pod-reader
+  automountServiceAccountToken: false
+  containers:
+    - name: client
+      image: curlimages/curl:8.12.1
+      command: ["sleep", "3600"]
+\end{lstlisting}
+
+\subsection{Implementation and Verification}
+
+\begin{lstlisting}
+exit
+
+kubectl apply -f api-client-hardened.yaml
+
+kubectl exec -it api-client-hardened \
+  -n demo04 -- sh
+
+ls -l /var/run/secrets/kubernetes.io/serviceaccount/
+\end{lstlisting}
+
+The expected result is that the automatically
+mounted ServiceAccount credential directory
+does not exist.
+
+The ServiceAccount remains assigned to the Pod,
+and its underlying RBAC permissions are unchanged.
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Property & Original & Hardened \\
+\midrule
+ServiceAccount assigned & Yes & Yes \\
+Automatic token mounting & Yes & No \\
+RBAC permissions & Read Pods & Read Pods \\
+Automatic token exposure & Yes & No \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Disabling unnecessary token mounting reduces
+credential exposure and limits opportunities
+for credential theft.
+
+This configuration does not independently
+prevent all possible API access.
+
+\section{ClusterRole Creation}
+
+A ClusterRole was introduced to demonstrate
+the expansion of permissions beyond a
+single namespace.
+
+\subsection{ClusterRole Manifest}
+
+\begin{lstlisting}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cluster-pod-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+\end{lstlisting}
+
+Unlike a Role, a ClusterRole is not associated
+with a specific namespace.
+
+ClusterRoles can define permissions for
+cluster-scoped resources or reusable permissions
+for namespaced resources.
+
+\subsection{Implementation}
+
+\begin{lstlisting}
+exit
+
+kubectl apply -f cluster-pod-reader.yaml
+
+kubectl get clusterrole cluster-pod-reader
+\end{lstlisting}
+
+\section{ClusterRoleBinding Creation}
+
+A ClusterRoleBinding was created to grant the
+ClusterRole permissions to the ServiceAccount
+across the cluster.
+
+\subsection{ClusterRoleBinding Manifest}
+
+\begin{lstlisting}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cluster-pod-reader-binding
+subjects:
+  - kind: ServiceAccount
+    name: pod-reader
+    namespace: demo04
+roleRef:
+  kind: ClusterRole
+  name: cluster-pod-reader
+  apiGroup: rbac.authorization.k8s.io
+\end{lstlisting}
+
+\subsection{Implementation}
+
+\begin{lstlisting}
+kubectl apply -f cluster-pod-reader-binding.yaml
+\end{lstlisting}
+
+The ServiceAccount receives cluster-wide Pod
+read permissions through the ClusterRoleBinding.
+
+\section{Expanded Authorization}
+
+The expanded permission configuration can be
+verified through authorization reviews.
+
+\begin{lstlisting}
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n default
+
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n kube-system
+
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  --all-namespaces
+
+kubectl auth can-i delete pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n kube-system
+
+kubectl auth can-i get secrets \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n kube-system
+\end{lstlisting}
+
+An actual cluster-wide Pod retrieval request
+provides additional verification.
+
+\begin{lstlisting}
+kubectl get pods -A \
+  --as=system:serviceaccount:demo04:pod-reader
+\end{lstlisting}
+
+The expanded configuration permits cluster-wide
+Pod visibility without granting Pod modification
+or Secret retrieval permissions.
+
+\section{Binding Scope}
+
+The scope of a permission grant depends
+on the type of binding used.
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Binding & Reference & Grant Scope \\
+\midrule
+RoleBinding & Role & Namespace \\
+RoleBinding & ClusterRole & Namespace \\
+ClusterRoleBinding & ClusterRole & Cluster-wide \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+A RoleBinding can reference a ClusterRole
+without granting its permissions across
+the entire cluster.
+
+\section{Privilege Revocation}
+
+The ClusterRoleBinding was removed to demonstrate
+revocation of cluster-wide permissions.
+
+\begin{lstlisting}
+kubectl delete clusterrolebinding \
+  cluster-pod-reader-binding
+\end{lstlisting}
+
+The remaining authorization can be examined
+using the following commands.
+
+\begin{lstlisting}
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  --all-namespaces
+\end{lstlisting}
+
+The expected results are yes for demo04 and
+no for cluster-wide Pod retrieval.
+
+The original RoleBinding remains independent
+of the removed ClusterRoleBinding.
+
+\subsection{Complete Permission Revocation}
+
+The original RoleBinding can also be removed.
+
+\begin{lstlisting}
+kubectl delete rolebinding \
+  pod-reader-binding -n demo04
+
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:demo04:pod-reader \
+  -n demo04
+\end{lstlisting}
+
+Without additional permission grants, the
+ServiceAccount can no longer list Pods.
+
+Removing a RoleBinding does not invalidate
+the ServiceAccount's authentication token.
+It removes the associated permission grant.
+
+\subsection{Restore Least-Privilege Configuration}
+
+\begin{lstlisting}
+kubectl apply -f pod-reader-binding.yaml
+
+kubectl delete clusterrole cluster-pod-reader
+\end{lstlisting}
+
+The original namespace-scoped read-only
+configuration is restored.
+
+\section{Authorization Summary}
+
+\begin{center}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Operation & Initial & Role & Cluster & Revoked \\
+\midrule
+Read Pods in demo04 & No & Yes & Yes & Yes \\
+Read Pods in kube-system & No & No & Yes & No \\
+List Pods cluster-wide & No & No & Yes & No \\
+Modify Pods & No & No & No & No \\
+Read Secrets & No & No & No & No \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The revoked column represents removal of the
+cluster-wide grant while retaining the original
+namespace-scoped RoleBinding.
+
+The matrix assumes no additional RBAC grants.
+
+\section{Additive Authorization}
+
+Kubernetes RBAC permissions are additive.
+
+When multiple bindings grant permissions
+to the same identity, the effective RBAC
+permissions are the union of those grants.
+
+RBAC does not provide explicit deny rules.
+
+Removing one binding does not revoke permissions
+that remain granted through another binding.
+
+\section{Security Considerations}
+
+\begin{itemize}
+
+    \item Authentication and authorization are
+    independent security mechanisms.
+
+    \item ServiceAccounts should receive only
+    the permissions required by their workloads.
+
+    \item Namespace-scoped permissions should
+    be preferred when cluster-wide access
+    is unnecessary.
+
+    \item Read-only permissions may expose
+    container images, internal addresses,
+    labels, and sensitive configurations.
+
+    \item Workload modification permissions
+    should be restricted to protect
+    label-based network access controls.
+
+    \item Unnecessary ServiceAccount token
+    mounting should be disabled.
+
+    \item API communications should use
+    verified TLS connections.
+
+    \item Separate workloads should use
+    dedicated least-privilege identities.
+
+    \item Removing RBAC bindings revokes
+    permission grants rather than
+    authentication credentials.
+
+    \item RBAC should be combined with
+    NetworkPolicies, admission controls,
+    and workload hardening.
+
+\end{itemize}
+
+\section{Key Takeaways}
+
+\begin{itemize}
+    \item ServiceAccounts provide workload identities.
+
+    \item Roles and ClusterRoles define permissions.
+
+    \item Bindings grant permissions to identities.
+
+    \item RoleBindings provide namespace-scoped
+    authorization.
+
+    \item ClusterRoleBindings provide cluster-wide
+    authorization.
+
+    \item Kubernetes RBAC is additive and allow-only.
+
+    \item ServiceAccount tokens enable direct
+    API authentication.
+
+    \item Least-privilege authorization reduces
+    the impact of compromised workloads.
+
+    \item Credential exposure can be reduced
+    independently of authorization permissions.
+\end{itemize}
+
+\section{Limitations}
+
+This demonstration focuses on Kubernetes
+API authorization and ServiceAccount
+credential exposure.
+
+Token expiration, token audience restrictions,
+external identity providers, admission policies,
+and audit logging were not independently tested.
+
+The authorization matrix describes the expected
+behavior of the demonstrated configuration.
+Complete terminal output was not retained
+for every verification command.
+
+\section{Cleanup}
+
+Cluster-scoped resources must be removed
+independently of the namespace.
+
+\begin{lstlisting}
+kubectl delete clusterrolebinding \
+  cluster-pod-reader-binding --ignore-not-found
+
+kubectl delete clusterrole \
+  cluster-pod-reader --ignore-not-found
+
+kubectl config set-context \
+  --current --namespace=default
+
+kubectl delete namespace demo04
+\end{lstlisting}
+
+\section{Conclusion}
+
+This demonstration implemented Kubernetes RBAC
+through ServiceAccounts, Roles, RoleBindings,
+ClusterRoles, and ClusterRoleBindings.
+
+Direct API requests demonstrated the distinction
+between authentication and authorization.
+
+ServiceAccount token hardening demonstrated how
+credential exposure can be reduced without
+changing underlying authorization permissions.
+
+The privilege expansion and revocation exercises
+illustrated the importance of binding scope
+and additive authorization.
+
+Together, these mechanisms provide a foundation
+for least-privilege access, workload identity
+management, and defense-in-depth security
+within Kubernetes environments.
+
+\end{document}
