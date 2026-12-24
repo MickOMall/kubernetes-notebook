@@ -15,7 +15,7 @@ Each demonstration will include:
 - [x] Deployments, scaling, and rollbacks
 - [x] Services and DNS
 - [x] NetworkPolicies
-- [ ] RBAC and ServiceAccounts
+- [x] RBAC and ServiceAccounts
 - [ ] Secrets management
 - [ ] Container hardening
 - [ ] Pod Security Admission
