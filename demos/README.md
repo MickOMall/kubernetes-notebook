@@ -10,7 +10,7 @@ Each demonstration will include:
 - Testing and verification
 - Observations and security considerations
 
-## Planned Demonstrations
+## Completed Demonstrations
 
 - [x] Deployments, scaling, and rollbacks
 - [x] Services and DNS
