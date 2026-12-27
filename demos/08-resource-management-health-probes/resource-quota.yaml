@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: demo08-quota
+  namespace: demo08
+spec:
+  hard:
+    requests.cpu: "400m"
+    requests.memory: "256Mi"
+    limits.cpu: "800m"
+    limits.memory: "512Mi"
+    pods: "3"
