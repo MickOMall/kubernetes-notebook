@@ -1,0 +1,488 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage[hidelinks]{hyperref}
+
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\renewcommand{\arraystretch}{1.15}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\lstset{
+    basicstyle=\small\ttfamily,
+    columns=fullflexible,
+    keepspaces=true,
+    showstringspaces=false,
+    breaklines=true,
+    frame=single
+}
+
+\tikzset{
+    block/.style={
+        draw,
+        align=center,
+        minimum height=9mm,
+        inner sep=5pt,
+        font=\small
+    },
+    arrow/.style={-{Latex[length=2mm]}},
+    group/.style={draw,dashed,inner sep=7pt}
+}
+
+\title{
+    \textbf{Kubernetes Security Demonstration 08}\\
+    \large Resource Management and Health Probes
+}
+
+\author{Michael (Mick) O'Malley}
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This demonstration examines Kubernetes resource
+management, namespace-level resource governance,
+application health monitoring, and automated
+container recovery. Resource requests and limits,
+Quality of Service classifications, ResourceQuota,
+LimitRange, readiness probes, and liveness probes
+were evaluated in a controlled Kubernetes environment.
+The experiments demonstrate how resource constraints
+and health monitoring contribute to workload
+availability and defense in depth.
+\end{abstract}
+
+\section{Experimental Environment}
+
+The experiments were conducted using a Killercoda
+Kubernetes sandbox with the following configuration.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Component & Configuration \\
+\midrule
+Kubernetes & v1.37.1 \\
+Operating System & Ubuntu 24.04.5 LTS \\
+Container Runtime & containerd v2.2.1 \\
+Container Network Interface & Cilium \\
+Namespace & \texttt{demo08} \\
+CPU Capacity & 1 vCPU \\
+Memory Capacity & 2300120 KiB \\
+Allocatable Memory & 2197720 KiB \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Resource Management Architecture}
+
+Kubernetes resource requests inform scheduling
+decisions, while resource limits constrain container
+resource consumption. Namespace-level policies
+provide additional resource governance.
+
+\begin{center}
+\begin{tikzpicture}[node distance=8mm and 8mm]
+
+\node[block] (api) {Kubernetes API Server};
+
+\node[block,below left=of api] (quota)
+{ResourceQuota\\Aggregate Constraints};
+
+\node[block,below right=of api] (range)
+{LimitRange\\Defaults and Constraints};
+
+\node[block,below=20mm of api] (scheduler)
+{Scheduler\\Resource Requests};
+
+\node[block,below=of scheduler] (node)
+{Node / Kubelet};
+
+\node[block,below left=of node] (pod1)
+{Container A\\Resource Limits};
+
+\node[block,below right=of node] (pod2)
+{Container B\\Resource Limits};
+
+\draw[arrow] (api) -- (quota);
+\draw[arrow] (api) -- (range);
+\draw[arrow] (quota) -- (scheduler);
+\draw[arrow] (range) -- (scheduler);
+\draw[arrow] (scheduler) -- (node);
+\draw[arrow] (node) -- (pod1);
+\draw[arrow] (node) -- (pod2);
+
+\end{tikzpicture}
+\end{center}
+
+The diagram presents a conceptual resource governance
+architecture rather than the exact internal admission
+controller execution sequence.
+
+\section{Challenge 1: Resource Baseline}
+
+An Ubuntu Pod was deployed without explicit CPU or
+memory requests and limits.
+
+The Pod entered the Running state and was classified
+as BestEffort. Node inspection established the
+following initial resource allocation.
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+Resource & Requests & Limits \\
+\midrule
+CPU & 325m & 1000m \\
+Memory & 210Mi & 1364Mi \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+These values represent configured resource requests
+and limits rather than live resource utilization.
+
+\section{Challenge 2: Requests, Limits and QoS}
+
+Two additional Pods were deployed to demonstrate
+Burstable and Guaranteed Quality of Service
+classifications.
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{Yllll}
+\toprule
+QoS & CPU Req. & CPU Lim. & Mem. Req. & Mem. Lim. \\
+\midrule
+BestEffort & None & None & None & None \\
+Burstable & 100m & 200m & 64Mi & 128Mi \\
+Guaranteed & 100m & 100m & 64Mi & 64Mi \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+All three Pods reached the Running state with zero
+container restarts.
+
+The additional workloads increased the expected
+aggregate CPU requests to 525m and CPU limits to
+1300m. The expected node allocation was confirmed
+during the interactive experiment.
+
+Configured CPU limits exceeded total node capacity,
+demonstrating resource overcommitment.
+
+Scheduling is primarily based on resource requests
+rather than the sum of resource limits.
+
+\section{Challenge 3: Memory Exhaustion}
+
+A Python container was configured with a memory
+request of 32 MiB and a memory limit of 64 MiB.
+
+The application attempted to allocate 128 MiB
+using the following bounded allocation.
+
+\begin{lstlisting}[language=Python]
+import time
+print("Allocating memory...", flush=True)
+data = bytearray(128 * 1024 * 1024)
+time.sleep(60)
+\end{lstlisting}
+
+The container was terminated approximately one
+second after startup.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Attribute & Observed Result \\
+\midrule
+Memory Limit & 64 MiB \\
+Attempted Allocation & 128 MiB \\
+Pod Phase & Failed \\
+Termination Reason & OOMKilled \\
+Exit Code & 137 \\
+Restart Count & 0 \\
+Restart Policy & Never \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The experiment demonstrates how memory limits can
+contain excessive memory consumption at the
+container level.
+
+CPU limits generally result in throttling rather
+than termination. Memory limit enforcement may
+result in an out-of-memory kill.
+
+\section{Challenge 4: Namespace Resource Governance}
+
+The previous Pods were removed and a ResourceQuota
+and LimitRange were applied to the namespace.
+
+LimitRange established default container requests
+and limits, along with minimum and maximum resource
+constraints.
+
+Recreating the original baseline Pod caused
+automatic resource defaulting.
+
+The LimitRanger admission plugin added an
+annotation identifying the injected CPU and memory
+requests and limits.
+
+The baseline Pod consequently changed from
+BestEffort to Burstable without modification of
+its original manifest.
+
+\subsection{ResourceQuota Enforcement}
+
+Three Pods were admitted into the namespace.
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+Resource & Used & Hard Limit \\
+\midrule
+Pods & 3 & 3 \\
+CPU Requests & 300m & 400m \\
+CPU Limits & 500m & 800m \\
+Memory Requests & 192Mi & 256Mi \\
+Memory Limits & 320Mi & 512Mi \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+An attempt to create a fourth Pod resulted in the
+following admission rejection.
+
+\begin{lstlisting}
+Error from server (Forbidden):
+pods "quota-test" is forbidden:
+exceeded quota: demo08-quota,
+requested: pods=1, used: pods=3, limited: pods=3
+\end{lstlisting}
+
+This demonstrates that exceeding any applicable
+quota constraint can prevent workload admission.
+
+\section{Challenge 5: Readiness Probes}
+
+An NGINX Pod was deployed with an executable
+readiness probe that checked for the presence
+of \texttt{/tmp/ready}.
+
+A ClusterIP Service selected the Pod through its
+application label.
+
+Creating and removing the readiness file changed
+the Pod's readiness state without requiring a
+container restart.
+
+\begin{center}
+\begin{tikzpicture}[node distance=9mm and 13mm]
+
+\node[block] (client) {Client};
+\node[block,below=of client] (service)
+{ClusterIP Service};
+
+\node[block,below left=of service] (ready)
+{Ready Endpoint\\Eligible for Traffic};
+
+\node[block,below right=of service] (unready)
+{Unready Endpoint\\Traffic Excluded};
+
+\draw[arrow] (client) -- (service);
+\draw[arrow] (service) -- (ready);
+\draw[dashed] (service) -- (unready);
+
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{Ylll}
+\toprule
+Condition & Ready & Phase & Restarts \\
+\midrule
+File absent & 0/1 & Running & 0 \\
+File present & 1/1 & Running & 0 \\
+File removed & 0/1 & Running & 0 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The final EndpointSlice inspection explicitly
+confirmed that the endpoint reported
+\texttt{ready: false} and \texttt{serving: false}.
+
+The experiment evaluated endpoint readiness rather
+than directly measuring client traffic delivery.
+
+\section{Challenge 6: Liveness and Automated Recovery}
+
+An Ubuntu container was configured to create
+\texttt{/tmp/healthy} during startup.
+
+A liveness probe checked the file every three
+seconds, with a failure threshold of two.
+
+Removing the file caused two consecutive probe
+failures. The kubelet initiated container
+termination and recovery.
+
+\begin{center}
+\begin{tikzpicture}[node distance=7mm]
+
+\node[block] (healthy) {Healthy Container};
+
+\node[block,below=of healthy] (failure)
+{Health File Removed};
+
+\node[block,below=of failure] (probe)
+{Two Liveness Probe Failures};
+
+\node[block,below=of probe] (kill)
+{Kubelet Terminates Container};
+
+\node[block,below=of kill] (restart)
+{Container Restarted};
+
+\node[block,below=of restart] (recovery)
+{Health File Recreated};
+
+\draw[arrow] (healthy) -- (failure);
+\draw[arrow] (failure) -- (probe);
+\draw[arrow] (probe) -- (kill);
+\draw[arrow] (kill) -- (restart);
+\draw[arrow] (restart) -- (recovery);
+
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Attribute & Observed Result \\
+\midrule
+Probe Failures & 2 \\
+Previous Termination Reason & Error \\
+Previous Exit Code & 137 \\
+Restart Count & 1 \\
+Pod IP Address & 192.168.0.44, retained \\
+Container ID & Changed \\
+Health File & Automatically recreated \\
+Final Container Status & Running and Ready \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The original Pod retained its IP address while
+the container was replaced.
+
+Unlike the memory exhaustion experiment, exit
+code 137 was associated with liveness-triggered
+termination rather than an OOMKilled reason.
+
+This illustrates the importance of inspecting
+container termination reasons and Kubernetes
+events during incident investigation.
+
+\section{Health Probe Comparison}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Probe & Purpose \\
+\midrule
+Readiness & Determines eligibility for normal
+Service traffic. \\
+Liveness & Detects failures requiring container
+restart. \\
+Startup & Prevents premature readiness and
+liveness checks during initialization. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Startup probes were reviewed conceptually and
+were not deployed during the practical experiment.
+
+\section{Security Implications}
+
+Resource management and health monitoring support
+the availability component of the confidentiality,
+integrity, and availability triad.
+
+\begin{itemize}
+    \item Resource limits constrain excessive
+    container resource consumption.
+
+    \item ResourceQuota restricts aggregate
+    namespace resource allocations.
+
+    \item LimitRange establishes resource defaults
+    and admission constraints.
+
+    \item Readiness probes prevent normal Service
+    routing to unready endpoints.
+
+    \item Liveness probes support automated
+    container recovery.
+\end{itemize}
+
+These mechanisms complement network isolation,
+access control, secrets management, container
+hardening, and Pod Security Admission.
+
+They reduce resource exhaustion risks but do not
+eliminate all denial-of-service scenarios.
+
+\section{Experimental Limitations}
+
+The demonstration was conducted on a single-node
+sandbox rather than a production cluster.
+
+CPU throttling was discussed but not measured
+experimentally. LimitRange minimum and maximum
+constraints were configured but not independently
+tested.
+
+The health probes used artificial file-based
+conditions to provide deterministic failure
+simulation. Production health probes should
+reflect actual application health.
+
+The post-OOM status of the other workloads was
+not independently recorded.
+
+\section{Conclusion}
+
+The experiments demonstrated Kubernetes resource
+classification, memory limit enforcement,
+namespace resource governance, endpoint readiness
+management, and automated container recovery.
+
+Combining resource constraints with application
+health monitoring provides an additional layer
+of infrastructure resilience and contributes
+to defense in depth.
+
+\section*{Repository}
+
+\url{https://github.com/MickOMall/kubernetes-notebook}
+
+\end{document}
