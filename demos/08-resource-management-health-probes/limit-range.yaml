@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: demo08-limits
+  namespace: demo08
+spec:
+  limits:
+  - type: Container
+    default:
+      cpu: "200m"
+      memory: "128Mi"
+    defaultRequest:
+      cpu: "100m"
+      memory: "64Mi"
+    max:
+      cpu: "400m"
+      memory: "256Mi"
+    min:
+      cpu: "25m"
+      memory: "16Mi"
