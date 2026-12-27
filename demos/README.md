@@ -17,6 +17,6 @@ Each demonstration will include:
 - [x] NetworkPolicies
 - [x] RBAC and ServiceAccounts
 - [x] Secrets management
-- [ ] Container hardening
-- [ ] Pod Security Admission
-- [ ] Resource management and health probes
+- [x] Container hardening
+- [x] Pod Security Admission
+- [x] Resource management and health probes
