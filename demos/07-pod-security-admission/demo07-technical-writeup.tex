@@ -1,0 +1,415 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage[hidelinks]{hyperref}
+
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\renewcommand{\arraystretch}{1.15}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\lstset{
+    basicstyle=\small\ttfamily,
+    columns=fullflexible,
+    keepspaces=true,
+    showstringspaces=false,
+    breaklines=true,
+    frame=single
+}
+
+\tikzset{
+    block/.style={
+        draw,
+        rounded corners,
+        align=center,
+        minimum height=9mm,
+        inner sep=5pt,
+        font=\small
+    },
+    arrow/.style={-{Latex[length=2mm]},thick}
+}
+
+\title{\textbf{Demo 07: Pod Security Admission}\\
+Namespace-Level Workload Security Enforcement}
+\author{Michael (Mick) O'Malley}
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+\section{Objective}
+
+This demonstration evaluates Kubernetes Pod Security Admission
+(PSA) as a mechanism for enforcing workload security requirements
+at the namespace level.
+
+The experiment examines Privileged, Baseline, and Restricted
+security profiles alongside enforce, warn, and audit modes.
+Runtime inspection is used to distinguish admission compliance
+from additional container hardening measures.
+
+\section{Environment}
+
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Component & Configuration \\
+\midrule
+Platform & Killercoda Kubernetes sandbox \\
+Namespace & \texttt{demo07} \\
+Container image & \texttt{ubuntu:24.04} \\
+Interface & kubectl and Bash \\
+Runtime inspection & Linux proc filesystem \\
+\bottomrule
+\end{tabularx}
+
+\section{Pod Security Admission Architecture}
+
+Pod Security Admission evaluates Pod specifications against
+Pod Security Standards during admission. Namespace labels
+determine the configured security profiles and admission modes.
+
+The admission controller does not continuously monitor runtime
+behavior or automatically evict existing Pods when namespace
+security requirements change.
+
+\begin{center}
+\begin{tikzpicture}[node distance=9mm and 12mm]
+
+\node[block] (request) {Pod Creation Request};
+\node[block,below=of request] (api) {Kubernetes API Server};
+\node[block,below=of api] (psa) {Pod Security Admission};
+\node[block,right=of psa] (policy) {Namespace\\Security Labels};
+
+\node[block,below left=of psa] (deny) {Rejected\\Admission};
+\node[block,below right=of psa] (allow) {Accepted\\Admission};
+
+\draw[arrow] (request) -- (api);
+\draw[arrow] (api) -- (psa);
+\draw[arrow] (policy) -- (psa);
+\draw[arrow] (psa) -- node[left,font=\scriptsize]
+    {Enforce violation} (deny);
+\draw[arrow] (psa) -- node[right,font=\scriptsize]
+    {Enforce satisfied} (allow);
+
+\end{tikzpicture}
+\end{center}
+
+Warning and audit evaluations can provide additional information
+without independently rejecting the workload.
+
+\section{Security Profiles}
+
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Profile & Description \\
+\midrule
+Privileged & Unrestricted by Pod Security Standards. \\
+Baseline & Prevents common dangerous container configurations. \\
+Restricted & Requires stronger workload security controls. \\
+\bottomrule
+\end{tabularx}
+
+\section{Privileged Workload}
+
+The namespace was initially configured with Privileged enforcement.
+
+\begin{lstlisting}
+kubectl label namespace demo07 \
+  pod-security.kubernetes.io/enforce=privileged \
+  --overwrite
+\end{lstlisting}
+
+A Pod configured with \texttt{privileged: true} was successfully
+deployed. Runtime inspection produced the following results.
+
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Attribute & Observed Value \\
+\midrule
+UID & 0 \\
+GID & 0 \\
+CapPrm & \texttt{000001ffffffffff} \\
+CapEff & \texttt{000001ffffffffff} \\
+CapBnd & \texttt{000001ffffffffff} \\
+NoNewPrivs & 0 \\
+Seccomp & 0 \\
+Seccomp filters & 0 \\
+\bottomrule
+\end{tabularx}
+
+These results demonstrate the extensive capabilities and absence
+of seccomp filtering in the tested privileged container.
+
+\section{Baseline Enforcement}
+
+The namespace enforcement profile was changed to Baseline.
+
+\begin{lstlisting}
+kubectl label namespace demo07 \
+  pod-security.kubernetes.io/enforce=baseline \
+  --overwrite
+\end{lstlisting}
+
+Kubernetes warned that the existing privileged Pod violated the
+new security profile. The existing Pod remained present and was
+manually deleted.
+
+An attempt to recreate the privileged Pod was rejected because
+the container explicitly requested privileged execution.
+
+A standard Ubuntu Pod without an explicit security context
+was subsequently admitted and reached Running status.
+
+\section{Restricted Enforcement}
+
+The namespace enforcement profile was changed to Restricted.
+
+\begin{lstlisting}
+kubectl label namespace demo07 \
+  pod-security.kubernetes.io/enforce=restricted \
+  --overwrite
+\end{lstlisting}
+
+The existing baseline Pod remained running despite violating
+the new policy. Following deletion, recreation was rejected
+for four security violations.
+
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Violation & Required Remediation \\
+\midrule
+Privilege escalation &
+Set \texttt{allowPrivilegeEscalation: false}. \\
+Unrestricted capabilities &
+Drop all Linux capabilities. \\
+Root execution &
+Require non-root execution. \\
+Missing seccomp profile &
+Configure RuntimeDefault or Localhost. \\
+\bottomrule
+\end{tabularx}
+
+This experiment confirms that tightening admission policy does
+not retroactively terminate existing workloads.
+
+\section{Restricted-Compliant Workload}
+
+A compliant Pod was deployed using the following container
+security context.
+
+\begin{lstlisting}
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  seccompProfile:
+    type: RuntimeDefault
+\end{lstlisting}
+
+The Pod was successfully admitted under Restricted enforcement.
+
+Runtime inspection confirmed seccomp filter mode and one
+attached seccomp filter.
+
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Test & Observed Result \\
+\midrule
+Restricted admission & Accepted \\
+Seccomp & 2 (filter mode) \\
+Seccomp filters & 1 \\
+Write to root directory & Permission denied \\
+Write to /tmp & Successful \\
+Created file ownership & ubuntu:ubuntu \\
+\bottomrule
+\end{tabularx}
+
+The manifest intentionally omitted
+\texttt{readOnlyRootFilesystem}.
+
+The successful write to \texttt{/tmp} demonstrates that Restricted
+admission compliance does not require a read-only root filesystem.
+The failed root directory write resulted from Linux filesystem
+permissions rather than a read-only filesystem.
+
+\section{Warning Mode}
+
+The namespace was configured to enforce Baseline while warning
+against Restricted violations.
+
+\begin{lstlisting}
+kubectl label namespace demo07 \
+  pod-security.kubernetes.io/enforce=baseline \
+  pod-security.kubernetes.io/warn=restricted \
+  --overwrite
+\end{lstlisting}
+
+The baseline Pod was successfully admitted with warnings identifying
+the same four Restricted security violations.
+
+An attempt to deploy the privileged Pod was rejected by Baseline
+enforcement.
+
+\begin{center}
+\begin{tikzpicture}[node distance=9mm and 9mm]
+
+\node[block] (pod) {Baseline Pod};
+\node[block,below=of pod] (enforce) {Baseline Enforce\\Pass};
+\node[block,below=of enforce] (warn) {Restricted Warn\\Violation};
+\node[block,below=of warn] (result) {Admission Accepted\\Warning Returned};
+
+\draw[arrow] (pod) -- (enforce);
+\draw[arrow] (enforce) -- (warn);
+\draw[arrow] (warn) -- (result);
+
+\end{tikzpicture}
+\end{center}
+
+Warning mode provides a mechanism for identifying workloads
+that require remediation without immediately rejecting them.
+
+\section{Audit Mode}
+
+The namespace was subsequently configured with Baseline
+enforcement, Privileged warning, and Restricted auditing.
+
+\begin{lstlisting}
+kubectl label namespace demo07 \
+  pod-security.kubernetes.io/enforce=baseline \
+  pod-security.kubernetes.io/warn=privileged \
+  pod-security.kubernetes.io/audit=restricted \
+  --overwrite
+\end{lstlisting}
+
+The baseline Pod was deleted and recreated successfully without
+Pod Security warnings.
+
+The API server manifest was inspected for explicit audit
+configuration flags.
+
+\begin{lstlisting}
+grep -E 'audit-log-path|audit-policy-file|audit-webhook-config-file' \
+  /etc/kubernetes/manifests/kube-apiserver.yaml
+\end{lstlisting}
+
+No matching configuration flags were returned.
+
+Restricted audit mode was configured successfully, but the
+generation and persistence of audit events were not independently
+verified in the sandbox.
+
+\section{Experimental Results}
+
+\begin{tabularx}{\textwidth}{YYl}
+\toprule
+Workload & Policy Configuration & Outcome \\
+\midrule
+Privileged & Privileged enforce & Accepted \\
+Privileged & Baseline enforce & Rejected \\
+Baseline & Baseline enforce & Accepted \\
+Existing baseline & Restricted enforce & Retained \\
+New baseline & Restricted enforce & Rejected \\
+Hardened & Restricted enforce & Accepted \\
+Baseline & Baseline enforce, Restricted warn & Warned \\
+Privileged & Baseline enforce, Restricted warn & Rejected \\
+Baseline & Baseline enforce, Restricted audit & Accepted \\
+\bottomrule
+\end{tabularx}
+
+\section{Production Security Implications}
+
+Organizations can introduce stronger workload security standards
+incrementally by combining Baseline enforcement with Restricted
+warning and audit policies.
+
+\begin{center}
+\begin{tikzpicture}[node distance=7mm]
+
+\node[block] (a) {Baseline Enforcement};
+\node[block,below=of a] (b) {Restricted Warn and Audit};
+\node[block,below=of b] (c) {Identify Noncompliant Workloads};
+\node[block,below=of c] (d) {Remediate and Test};
+\node[block,below=of d] (e) {Restricted Enforcement};
+
+\draw[arrow] (a) -- (b);
+\draw[arrow] (b) -- (c);
+\draw[arrow] (c) -- (d);
+\draw[arrow] (d) -- (e);
+
+\end{tikzpicture}
+\end{center}
+
+Pod Security Admission complements other Kubernetes security
+mechanisms.
+
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Mechanism & Security Function \\
+\midrule
+RBAC & Controls API authorization. \\
+NetworkPolicy & Controls permitted network communication. \\
+Security Context & Configures container execution privileges. \\
+Pod Security Admission & Enforces workload admission requirements. \\
+Secrets Management & Supports sensitive credential handling. \\
+Runtime Monitoring & Detects suspicious runtime behavior. \\
+\bottomrule
+\end{tabularx}
+
+\section{Limitations}
+
+\begin{itemize}
+    \item Persistent audit events were not independently verified.
+    \item The running status of the privileged Pod immediately
+    following Baseline policy activation was not explicitly
+    inspected before deletion.
+    \item Restricted runtime inspection did not test individual
+    prohibited system calls.
+    \item The experiment used namespace-level policies in a
+    disposable Kubernetes environment.
+    \item Security profiles used the implicit latest policy version
+    rather than a pinned Kubernetes policy version.
+\end{itemize}
+
+\section{Conclusion}
+
+This demonstration established the role of Pod Security Admission
+in preventing noncompliant workload configurations from entering
+a Kubernetes environment.
+
+The experiments demonstrated admission rejection, warning-based
+policy evaluation, audit policy configuration, and the retention
+of existing workloads after security policy changes.
+
+The results also established that Restricted compliance is a
+minimum security standard rather than a complete container
+hardening or runtime security solution.
+
+\section{References}
+
+\begin{enumerate}
+    \item Kubernetes Documentation, Pod Security Admission.\\
+    \url{https://kubernetes.io/docs/concepts/security/pod-security-admission/}
+
+    \item Kubernetes Documentation, Pod Security Standards.\\
+    \url{https://kubernetes.io/docs/concepts/security/pod-security-standards/}
+
+    \item Kubernetes Documentation, Auditing.\\
+    \url{https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/}
+\end{enumerate}
+
+\end{document}
