@@ -1,0 +1,564 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage[hidelinks]{hyperref}
+
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\renewcommand{\arraystretch}{1.15}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\lstset{
+    basicstyle=\small\ttfamily,
+    columns=fullflexible,
+    keepspaces=true,
+    showstringspaces=false,
+    breaklines=true,
+    frame=single
+}
+
+\tikzset{
+    block/.style={
+        draw,
+        rounded corners,
+        align=center,
+        minimum height=9mm,
+        inner sep=5pt,
+        font=\small
+    },
+    arrow/.style={
+        -{Latex[length=2mm]},
+        thick
+    },
+    group/.style={
+        draw,
+        dashed,
+        rounded corners,
+        inner sep=8pt
+    }
+}
+
+\title{
+    \textbf{Kubernetes Security Demonstration 06}\\
+    Container Hardening and Linux Security Contexts
+}
+
+\author{Michael (Mick) O'Malley}
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This demonstration evaluates multiple layers of Kubernetes
+container hardening through incremental configuration and
+runtime verification. Seven Pods were deployed to examine
+non-root execution, privilege escalation prevention, Linux
+capability removal, read-only root filesystems, controlled
+writable storage, and seccomp filtering. Linux process
+attributes and filesystem operations were inspected to
+verify the effects of each security control. The final
+container operated as an unprivileged user with zero
+Linux capabilities, privilege escalation prevention,
+a read-only root filesystem, and an active seccomp filter.
+The results demonstrate the application of least privilege
+and defense in depth to containerized workloads.
+\end{abstract}
+
+\section{Objective}
+
+The objective was to evaluate Kubernetes security contexts
+and their effects on the underlying Linux process
+environment.
+
+The demonstration incrementally introduced security
+controls to isolate their effects and compare the
+resulting runtime behavior against an unhardened baseline.
+
+\section{Experimental Environment}
+
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+\textbf{Component} & \textbf{Configuration} \\
+\midrule
+Platform & Killercoda Kubernetes sandbox \\
+Namespace & \texttt{demo06} \\
+Container image & \texttt{ubuntu:24.04} \\
+Workload & Ubuntu container executing sleep \\
+Management interface & kubectl \\
+Verification interface & Linux shell and proc filesystem \\
+\bottomrule
+\end{tabularx}
+
+\section{Security Architecture}
+
+\begin{center}
+\begin{tikzpicture}[node distance=7mm]
+
+\node[block, minimum width=7cm] (app)
+{Container Application};
+
+\node[block, below=of app, minimum width=7cm] (identity)
+{Non-Root Identity: UID/GID 1000};
+
+\node[block, below=of identity, minimum width=7cm] (priv)
+{Privilege Escalation Prevention};
+
+\node[block, below=of priv, minimum width=7cm] (caps)
+{Linux Capabilities: Drop ALL};
+
+\node[block, below=of caps, minimum width=7cm] (fs)
+{Read-Only Root Filesystem};
+
+\node[block, below=of fs, minimum width=7cm] (sec)
+{Seccomp: RuntimeDefault};
+
+\node[block, below=of sec, minimum width=7cm] (kernel)
+{Linux Kernel};
+
+\draw[arrow] (app) -- (identity);
+\draw[arrow] (identity) -- (priv);
+\draw[arrow] (priv) -- (caps);
+\draw[arrow] (caps) -- (fs);
+\draw[arrow] (fs) -- (sec);
+\draw[arrow] (sec) -- (kernel);
+
+\end{tikzpicture}
+\end{center}
+
+The diagram represents conceptual layers of defense rather
+than the literal order of Linux kernel security checks.
+
+Each security control addresses a different aspect of
+container compromise. Their combination reduces the
+privileges and resources available to a compromised
+application.
+
+\section{Methodology}
+
+Seven Pods were deployed incrementally. Each configuration
+introduced a new security control or storage configuration.
+
+The following commands were used to inspect the runtime
+identity and kernel security attributes:
+
+\begin{lstlisting}[language=bash]
+whoami
+id
+grep -E 'Cap|NoNewPrivs|Seccomp' /proc/$$/status
+\end{lstlisting}
+
+Filesystem behavior was evaluated using:
+
+\begin{lstlisting}[language=bash]
+touch /hardening-test
+touch /tmp/hardening-test
+ls -l /tmp/hardening-test
+\end{lstlisting}
+
+\subsection{Challenge 1: Baseline Inspection}
+
+The baseline container was deployed without an explicit
+security context.
+
+The process executed as root with UID and GID equal to zero.
+
+The effective, permitted, and bounding capability sets
+contained the following hexadecimal value:
+
+\begin{lstlisting}
+00000000a80425fb
+\end{lstlisting}
+
+This value represents fourteen enabled capability bits.
+
+Privilege escalation prevention and seccomp filtering
+were not enabled in the observed baseline environment.
+
+The root process successfully created a file in the
+container root directory.
+
+\subsection{Challenge 2: Non-Root Execution}
+
+The following security context was applied:
+
+\begin{lstlisting}
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+\end{lstlisting}
+
+The process executed as UID and GID 1000.
+
+The effective and permitted capability sets became zero,
+while the capability bounding set retained fourteen
+enabled capabilities.
+
+Writing to the root directory failed with a permission
+error. Writing to the temporary directory succeeded.
+
+The process retained supplementary group memberships
+defined by the Ubuntu container image.
+
+\subsection{Challenge 3: Privilege Escalation Prevention}
+
+Privilege escalation prevention was enabled using:
+
+\begin{lstlisting}
+allowPrivilegeEscalation: false
+\end{lstlisting}
+
+The Linux process status changed from:
+
+\begin{lstlisting}
+NoNewPrivs: 0
+\end{lstlisting}
+
+to:
+
+\begin{lstlisting}
+NoNewPrivs: 1
+\end{lstlisting}
+
+This flag prevents program execution from granting
+additional privileges through mechanisms such as
+setuid executables and file capabilities.
+
+The existing filesystem permissions and capability
+bounding set remained unchanged.
+
+\subsection{Challenge 4: Linux Capability Removal}
+
+All Linux capabilities were explicitly dropped:
+
+\begin{lstlisting}
+capabilities:
+  drop:
+  - ALL
+\end{lstlisting}
+
+The resulting process status contained:
+
+\begin{lstlisting}
+CapInh: 0000000000000000
+CapPrm: 0000000000000000
+CapEff: 0000000000000000
+CapBnd: 0000000000000000
+CapAmb: 0000000000000000
+\end{lstlisting}
+
+The effective capability set represents capabilities
+currently available for privileged operations.
+
+The bounding set limits capabilities obtainable through
+executable file capabilities and constrains additions
+to the inheritable capability set.
+
+Removing all capabilities eliminated the remaining
+capability bounding set observed in earlier configurations.
+
+\subsection{Challenge 5: Read-Only Root Filesystem}
+
+The following configuration was introduced:
+
+\begin{lstlisting}
+readOnlyRootFilesystem: true
+\end{lstlisting}
+
+The attempt to create a file in the temporary directory
+produced:
+
+\begin{lstlisting}
+touch: cannot touch '/tmp/hardening-test':
+Read-only file system
+\end{lstlisting}
+
+Unlike ordinary Linux permission restrictions, a
+read-only filesystem prevents writes even when a
+process would otherwise possess sufficient permissions.
+
+\subsection{Controlled Writable Storage}
+
+A separate Pod was configured with an emptyDir volume
+mounted at the temporary directory.
+
+\begin{lstlisting}
+volumeMounts:
+- name: temporary-storage
+  mountPath: /tmp
+
+volumes:
+- name: temporary-storage
+  emptyDir: {}
+\end{lstlisting}
+
+\begin{center}
+\begin{tikzpicture}[node distance=12mm]
+
+\node[block, minimum width=5cm] (app)
+{Container Process\\UID 1000};
+
+\node[block, below left=of app, minimum width=4cm] (root)
+{Root Filesystem\\Read-Only};
+
+\node[block, below right=of app, minimum width=4cm] (tmp)
+{emptyDir Volume\\Writable /tmp};
+
+\draw[arrow] (app) -- node[left,font=\small]
+{Write denied} (root);
+
+\draw[arrow] (app) -- node[right,font=\small]
+{Write allowed} (tmp);
+
+\end{tikzpicture}
+\end{center}
+
+The process successfully created a file in the mounted
+volume while writes to the root directory remained blocked.
+
+The emptyDir volume provides storage associated with
+the lifetime of the Pod.
+
+This configuration demonstrates that a read-only root
+filesystem does not require separately mounted volumes
+to be read-only.
+
+\subsection{Challenge 6: Seccomp Filtering}
+
+The final container introduced the runtime's default
+seccomp profile:
+
+\begin{lstlisting}
+seccompProfile:
+  type: RuntimeDefault
+\end{lstlisting}
+
+Seccomp, or Secure Computing Mode, restricts system
+calls available to Linux processes.
+
+\begin{center}
+\begin{tikzpicture}[node distance=10mm]
+
+\node[block, minimum width=5cm] (app)
+{Userspace Process};
+
+\node[block, below=of app, minimum width=5cm] (filter)
+{Seccomp Filter};
+
+\node[block, below left=of filter] (kernel)
+{Linux Kernel};
+
+\node[block, below right=of filter] (deny)
+{Restricted Operation};
+
+\draw[arrow] (app) -- node[right,font=\small]
+{System call} (filter);
+
+\draw[arrow] (filter) -- node[left,font=\small]
+{Allowed} (kernel);
+
+\draw[arrow] (filter) -- node[right,font=\small]
+{Filtered} (deny);
+
+\end{tikzpicture}
+\end{center}
+
+The final process status reported:
+
+\begin{lstlisting}
+Seccomp: 2
+Seccomp_filters: 1
+\end{lstlisting}
+
+The value two indicates seccomp filter mode rather
+than the number of configured rules.
+
+The filter count confirms that one filter was attached
+to the inspected process.
+
+\section{Experimental Results}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+\textbf{Pod} &
+\textbf{UID} &
+\textbf{Eff.} &
+\textbf{Bnd.} &
+\textbf{NNP} &
+\textbf{Sec.} \\
+\midrule
+Baseline & 0 & 14 & 14 & 0 & 0 \\
+Non-root & 1000 & 0 & 14 & 0 & 0 \\
+No escalation & 1000 & 0 & 14 & 1 & 0 \\
+Drop capabilities & 1000 & 0 & 0 & 1 & 0 \\
+Read-only & 1000 & 0 & 0 & 1 & 0 \\
+Read-only + volume & 1000* & 0* & 0* & 1* & 0* \\
+Hardened & 1000 & 0 & 0 & 1 & 2 \\
+\bottomrule
+\end{tabular}
+\caption{Progressive container security configuration.
+Capability values represent enabled capability bits.}
+\end{table}
+
+The starred values represent expected attributes based
+on the manifest. They were not independently inspected
+in the read-only volume Pod.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{lYY}
+\toprule
+\textbf{Pod} &
+\textbf{Write to /} &
+\textbf{Write to /tmp} \\
+\midrule
+Baseline & Allowed & Not tested \\
+Non-root & Permission denied & Allowed \\
+No escalation & Permission denied & Allowed \\
+Drop capabilities & Permission denied & Allowed \\
+Read-only & Not tested & Read-only filesystem \\
+Read-only + volume & Read-only filesystem & Allowed \\
+Hardened & Read-only filesystem & Allowed \\
+\bottomrule
+\end{tabularx}
+\caption{Observed filesystem write behavior.}
+\end{table}
+
+\section{Final Hardened Configuration}
+
+The final container combined all demonstrated controls.
+
+\begin{lstlisting}
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: true
+  seccompProfile:
+    type: RuntimeDefault
+\end{lstlisting}
+
+Runtime inspection confirmed:
+
+\begin{lstlisting}
+uid=1000(ubuntu) gid=1000(ubuntu)
+
+CapInh: 0000000000000000
+CapPrm: 0000000000000000
+CapEff: 0000000000000000
+CapBnd: 0000000000000000
+CapAmb: 0000000000000000
+NoNewPrivs: 1
+Seccomp: 2
+Seccomp_filters: 1
+\end{lstlisting}
+
+The container rejected writes to the root directory
+while allowing writes to the dedicated temporary volume.
+
+\section{Security Implications}
+
+The implemented controls collectively reduce the
+potential impact of remote code execution within a
+containerized application.
+
+\begin{itemize}
+    \item Non-root execution reduces initial privileges.
+
+    \item Privilege escalation prevention restricts
+    privilege gains through program execution.
+
+    \item Capability removal limits privileged
+    Linux operations.
+
+    \item Read-only root filesystems prevent
+    modification of files on the root filesystem.
+
+    \item Dedicated writable volumes limit the
+    locations where application writes are permitted.
+
+    \item Seccomp reduces the kernel system call
+    attack surface.
+\end{itemize}
+
+These mechanisms complement Kubernetes NetworkPolicies,
+RBAC, and Secrets management.
+
+Container hardening alone does not enforce network
+isolation or Kubernetes API authorization.
+
+\section{Limitations and Future Work}
+
+This demonstration verified runtime security attributes
+and filesystem restrictions. Individual blocked system
+calls and actual privilege escalation exploits were
+not tested.
+
+Supplementary group memberships remained inherited
+from the container image. Further hardening could
+restrict unnecessary supplementary groups and disable
+automatic service account token mounting when API
+access is not required.
+
+The runtime's default seccomp profile may differ
+across container runtimes and versions.
+
+The next demonstration will investigate Pod Security
+Admission as a mechanism for enforcing standardized
+security requirements at the namespace level.
+
+\section{Conclusion}
+
+This demonstration successfully implemented and
+verified multiple layers of Kubernetes container
+hardening.
+
+The final container operated as a non-root process
+with zero Linux capabilities, privilege escalation
+prevention, a read-only root filesystem, controlled
+writable storage, and active seccomp filtering.
+
+The results illustrate how Linux security mechanisms
+can be combined through Kubernetes security contexts
+to implement least privilege and defense in depth.
+
+\section*{References}
+
+\begin{itemize}
+    \item Kubernetes Security Context Documentation:\\
+    \url{https://kubernetes.io/docs/tasks/configure-pod-container/security-context/}
+
+    \item Kubernetes Seccomp Documentation:\\
+    \url{https://kubernetes.io/docs/tutorials/security/seccomp/}
+
+    \item Kubernetes Volume Documentation:\\
+    \url{https://kubernetes.io/docs/concepts/storage/volumes/}
+
+    \item Linux Capabilities Manual:\\
+    \url{https://man7.org/linux/man-pages/man7/capabilities.7.html}
+
+    \item Linux Seccomp Manual:\\
+    \url{https://man7.org/linux/man-pages/man2/seccomp.2.html}
+\end{itemize}
+
+\end{document}
