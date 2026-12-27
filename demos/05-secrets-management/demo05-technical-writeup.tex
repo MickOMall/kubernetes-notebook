@@ -1,0 +1,770 @@
+
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage[hidelinks]{hyperref}
+
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\renewcommand{\arraystretch}{1.2}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\lstset{
+    basicstyle=\small\ttfamily,
+    columns=fullflexible,
+    keepspaces=true,
+    showstringspaces=false,
+    breaklines=true,
+    frame=single
+}
+
+\tikzset{
+    block/.style={
+        draw,
+        rounded corners,
+        align=center,
+        minimum height=10mm,
+        inner sep=6pt,
+        font=\small
+    },
+    arrow/.style={
+        -{Latex[length=2mm]},
+        thick
+    }
+}
+
+\title{
+    \textbf{Kubernetes Security Demonstration 05}\\
+    \large Secrets Management, Credential Rotation,
+    and RBAC
+}
+
+\author{Michael (Mick) O'Malley}
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This demonstration investigates the creation, distribution,
+rotation, and authorization of Kubernetes Secrets.
+Two containerized workloads consume the same Secret using
+different mechanisms: environment variable injection and
+mounted Secret volumes. Credential rotation is performed
+to examine update propagation and workload lifecycle
+requirements. Role-Based Access Control (RBAC) is then
+used to restrict and revoke direct Secret access.
+The results illustrate the limitations of Base64 encoding,
+runtime credential exposure, and namespace-scoped
+authorization.
+\end{abstract}
+
+\section{Introduction}
+
+Applications frequently require sensitive configuration
+values such as passwords, API keys, certificates, and
+authentication tokens.
+
+Kubernetes provides the Secret resource to separate
+sensitive configuration from ordinary workload manifests.
+However, the Secret resource does not independently
+guarantee confidentiality.
+
+Effective Secret protection requires multiple controls,
+including authorization, encryption, workload isolation,
+and credential lifecycle management.
+
+This demonstration examines these mechanisms through
+practical experiments in a Kubernetes playground.
+
+\section{Experimental Environment}
+
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+\textbf{Component} & \textbf{Configuration} \\
+\midrule
+Platform & Killercoda Kubernetes Playground \\
+Namespace & \texttt{demo05} \\
+Container image & \texttt{nginx:1.27} \\
+Container runtime & containerd \\
+Secret & \texttt{db-secret} \\
+Secret type & Opaque \\
+Environment Pod & \texttt{secret-pod} \\
+Volume Pod & \texttt{secret-volume-pod} \\
+ServiceAccount & \texttt{secret-reader} \\
+\bottomrule
+\end{tabularx}
+
+All credentials used throughout the demonstration are
+synthetic values intended exclusively for laboratory use.
+
+\section{Threat Model}
+
+The demonstration considers the following security
+scenarios:
+
+\begin{itemize}
+    \item A user with direct permission to retrieve Secrets.
+    \item An attacker with access to a running container.
+    \item A workload consuming outdated credentials.
+    \item A ServiceAccount with excessive API permissions.
+    \item A user with workload creation privileges but
+    without direct Secret read permissions.
+\end{itemize}
+
+The final scenario is discussed conceptually and was not
+independently exploited during the experiment.
+
+\section{Secret Creation and Inspection}
+
+An Opaque Secret was created using the following manifest.
+
+\begin{lstlisting}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-secret
+  namespace: demo05
+type: Opaque
+stringData:
+  username: admin
+  password: demoPassword123
+\end{lstlisting}
+
+The namespace was created and configured as the current
+Kubernetes context.
+
+The Secret was successfully applied and inspected.
+
+\begin{lstlisting}
+kubectl describe secret db-secret -n demo05
+\end{lstlisting}
+
+The observed output included:
+
+\begin{lstlisting}
+Type: Opaque
+
+Data
+====
+password: 15 bytes
+username: 5 bytes
+\end{lstlisting}
+
+The describe operation displayed metadata and byte lengths
+rather than the credential values.
+
+Retrieving the complete resource exposed the encoded
+contents.
+
+\begin{lstlisting}
+kubectl get secret db-secret -n demo05 -o yaml
+\end{lstlisting}
+
+\begin{lstlisting}
+data:
+  password: ZGVtb1Bhc3N3b3JkMTIz
+  username: YWRtaW4=
+\end{lstlisting}
+
+\subsection{Base64 Encoding}
+
+Both values were decoded using standard Linux utilities.
+
+\begin{lstlisting}
+echo "ZGVtb1Bhc3N3b3JkMTIz" | base64 -d
+echo "YWRtaW4=" | base64 -d
+\end{lstlisting}
+
+The decoded values matched the original credentials:
+
+\begin{lstlisting}
+demoPassword123
+admin
+\end{lstlisting}
+
+Base64 provides a text-compatible representation of
+binary data. It does not provide encryption,
+authentication, or confidentiality.
+
+\subsection{Plaintext Annotation Exposure}
+
+Inspection of the deployed Secret revealed the annotation:
+
+\begin{lstlisting}
+kubectl.kubernetes.io/last-applied-configuration
+\end{lstlisting}
+
+Client-side application of the manifest preserved the
+original plaintext \texttt{stringData} values in this
+annotation.
+
+Consequently, a user retrieving the complete Secret
+resource could observe the original credentials without
+performing Base64 decoding.
+
+This demonstrates the importance of considering metadata
+and provisioning workflows when evaluating credential
+exposure.
+
+\section{Secret Distribution Mechanisms}
+
+Two Pods were configured to consume the same Secret using
+different distribution mechanisms.
+
+\begin{center}
+\begin{tikzpicture}[node distance=10mm]
+
+\node[block] (api) {Kubernetes API Server};
+
+\node[block,below=of api] (secret)
+{\texttt{db-secret}\\username and password};
+
+\node[block,below=of secret] (kubelet)
+{Kubelet};
+
+\node[block,below left=13mm and 7mm of kubelet] (env)
+{\texttt{secret-pod}\\Environment variables};
+
+\node[block,below right=13mm and 7mm of kubelet] (vol)
+{\texttt{secret-volume-pod}\\Mounted files};
+
+\draw[arrow] (api) -- (secret);
+\draw[arrow] (secret) -- (kubelet);
+\draw[arrow] (kubelet) -- (env);
+\draw[arrow] (kubelet) -- (vol);
+
+\end{tikzpicture}
+\end{center}
+
+The diagram represents the logical distribution path
+rather than every internal Kubernetes API operation.
+
+\subsection{Environment Variable Injection}
+
+The first Pod referenced the Secret through
+\texttt{valueFrom.secretKeyRef}.
+
+\begin{lstlisting}
+env:
+- name: DB_USERNAME
+  valueFrom:
+    secretKeyRef:
+      name: db-secret
+      key: username
+- name: DB_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: db-secret
+      key: password
+\end{lstlisting}
+
+This configuration separates credential values from
+the Pod specification.
+
+The kubelet retrieves the referenced Secret and supplies
+the decoded values when the container starts.
+
+The environment variables were inspected using:
+
+\begin{lstlisting}
+kubectl exec secret-pod -n demo05 -- \
+  printenv DB_USERNAME DB_PASSWORD
+\end{lstlisting}
+
+The credentials were available in plaintext inside the
+container.
+
+Although this approach avoids embedding credential
+values directly in the Pod manifest, it does not eliminate
+runtime exposure.
+
+\subsection{Mounted Secret Volumes}
+
+The second Pod mounted the Secret as a read-only volume.
+
+\begin{lstlisting}
+volumeMounts:
+- name: secret-volume
+  mountPath: /etc/db-secrets
+  readOnly: true
+
+volumes:
+- name: secret-volume
+  secret:
+    secretName: db-secret
+\end{lstlisting}
+
+The Secret keys appeared as individual files.
+
+\begin{lstlisting}
+kubectl exec secret-volume-pod -n demo05 -- \
+  ls /etc/db-secrets
+\end{lstlisting}
+
+Observed output:
+
+\begin{lstlisting}
+password
+username
+\end{lstlisting}
+
+Both files were inspected using the Linux
+\texttt{cat} command.
+
+The Pod description confirmed the read-only mount.
+
+\begin{lstlisting}
+Environment: <none>
+
+Mounts:
+  /etc/db-secrets from secret-volume (ro)
+\end{lstlisting}
+
+On Linux nodes, Kubernetes Secret volumes use a
+memory-backed filesystem.
+
+Read-only mounting prevents writes through the mount
+but does not prevent processes with sufficient access
+from reading its contents.
+
+\section{Credential Rotation and Propagation}
+
+The password was updated from
+\texttt{demoPassword123} to
+\texttt{RotatedPassword456}.
+
+The updated Secret was applied while both Pods
+remained running.
+
+\begin{lstlisting}
+kubectl apply -f db-secret.yaml
+\end{lstlisting}
+
+\subsection{Environment Variable Behavior}
+
+The original environment variable Pod continued
+to return the previous password.
+
+\begin{lstlisting}
+kubectl exec secret-pod -n demo05 -- \
+  printenv DB_USERNAME DB_PASSWORD
+\end{lstlisting}
+
+Observed output:
+
+\begin{lstlisting}
+admin
+demoPassword123
+\end{lstlisting}
+
+Secret-backed environment variables are populated
+during container startup and are not dynamically
+updated inside an existing container.
+
+\subsection{Mounted Volume Behavior}
+
+The mounted password file was inspected.
+
+\begin{lstlisting}
+kubectl exec secret-volume-pod -n demo05 -- \
+  cat /etc/db-secrets/password
+\end{lstlisting}
+
+The updated password was eventually observed.
+
+\begin{lstlisting}
+RotatedPassword456
+\end{lstlisting}
+
+An intermediate read returned no visible password.
+The cause was not independently established.
+A subsequent read confirmed the rotated value.
+
+The volume-mounted Pod was not recreated during
+this process.
+
+\subsection{Environment Pod Recreation}
+
+The standalone environment variable Pod was
+recreated to load the updated credentials.
+
+The final Pod status was:
+
+\begin{lstlisting}
+NAME                READY   STATUS    RESTARTS   AGE
+secret-pod          1/1     Running   0          5s
+secret-volume-pod   1/1     Running   0          15m
+\end{lstlisting}
+
+The recreated environment Pod returned:
+
+\begin{lstlisting}
+admin
+RotatedPassword456
+\end{lstlisting}
+
+The restart count remained zero because the workload
+was represented by a newly created Pod.
+
+\subsection{Comparative Results}
+
+\begin{tabularx}{\textwidth}{YYY}
+\toprule
+\textbf{Stage} &
+\textbf{Environment variable} &
+\textbf{Mounted file} \\
+\midrule
+Initial deployment &
+Original password &
+Original password \\
+
+After Secret rotation &
+Original password &
+Updated password \\
+
+After environment Pod recreation &
+Updated password &
+Updated password \\
+\bottomrule
+\end{tabularx}
+
+\begin{center}
+\begin{tikzpicture}[node distance=10mm]
+
+\node[block,text width=11cm] (initial)
+{Initial deployment\\Both workloads receive the original password};
+
+\node[block,text width=11cm,below=of initial] (rotation)
+{Secret rotation\\API resource receives updated credentials};
+
+\node[block,text width=5cm,below left=12mm and -2mm of rotation] (env)
+{Environment variables\\Original password retained};
+
+\node[block,text width=5cm,below right=12mm and -2mm of rotation] (vol)
+{Mounted volume\\Updated password propagated};
+
+\node[block,text width=5cm,below=of env] (restart)
+{Recreate environment Pod\\Updated password received};
+
+\draw[arrow] (initial) -- (rotation);
+\draw[arrow] (rotation) -- (env);
+\draw[arrow] (rotation) -- (vol);
+\draw[arrow] (env) -- (restart);
+
+\end{tikzpicture}
+\end{center}
+
+Mounted Secret volumes are useful for credential
+rotation because updated files can become available
+without recreating the workload.
+
+Applications must still reread the files to consume
+the updated credentials. Secret mounts using
+\texttt{subPath} do not receive automatic updates.
+
+\section{Role-Based Access Control}
+
+A ServiceAccount named \texttt{secret-reader}
+was created in the \texttt{demo05} namespace.
+
+A Role granted only the \texttt{get} verb on Secret
+resources.
+
+\begin{lstlisting}
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get"]
+\end{lstlisting}
+
+A RoleBinding associated the Role with the
+ServiceAccount.
+
+\begin{center}
+\begin{tikzpicture}[node distance=9mm]
+
+\node[block] (sa)
+{ServiceAccount\\\texttt{secret-reader}};
+
+\node[block,below=of sa] (rb)
+{RoleBinding\\\texttt{secret-read-binding}};
+
+\node[block,below=of rb] (role)
+{Role\\\texttt{secret-read-role}};
+
+\node[block,below=of role] (access)
+{Permission: get Secrets\\Namespace: demo05};
+
+\draw[arrow] (sa) -- (rb);
+\draw[arrow] (rb) -- (role);
+\draw[arrow] (role) -- (access);
+
+\end{tikzpicture}
+\end{center}
+
+\subsection{Authorization Testing}
+
+Authorization was evaluated using Kubernetes
+impersonation.
+
+\begin{lstlisting}
+kubectl auth can-i get secrets \
+  --as=system:serviceaccount:demo05:secret-reader \
+  -n demo05
+\end{lstlisting}
+
+The observed results were:
+
+\begin{tabularx}{\textwidth}{Yl}
+\toprule
+\textbf{Operation} & \textbf{Result} \\
+\midrule
+Get Secrets in demo05 & Allowed \\
+List Secrets & Denied \\
+Delete Secrets & Denied \\
+Update Secrets & Denied \\
+Get Pods & Denied \\
+Get Secrets in default namespace & Denied \\
+\bottomrule
+\end{tabularx}
+
+The Role permitted retrieval of individually named
+Secrets but did not permit listing Secret resources.
+
+Actual retrieval was demonstrated using:
+
+\begin{lstlisting}
+kubectl get secret db-secret -o yaml \
+  --as=system:serviceaccount:demo05:secret-reader \
+  -n demo05
+\end{lstlisting}
+
+The operation successfully returned the Secret,
+including its rotated credential and last-applied
+configuration annotation.
+
+\subsection{Permission Revocation}
+
+The RoleBinding was deleted.
+
+\begin{lstlisting}
+kubectl delete rolebinding secret-read-binding \
+  -n demo05
+\end{lstlisting}
+
+The authorization check subsequently returned:
+
+\begin{lstlisting}
+no
+\end{lstlisting}
+
+An actual Secret retrieval attempt returned:
+
+\begin{lstlisting}
+Error from server (Forbidden): secrets "db-secret"
+is forbidden
+\end{lstlisting}
+
+The ServiceAccount and Role remained present.
+Removing the RoleBinding revoked the permission
+relationship between them.
+
+Revocation does not erase credentials that were
+previously retrieved or distributed to workloads.
+
+\section{Security Analysis}
+
+\subsection{Encryption and Confidentiality}
+
+Base64 encoding does not provide cryptographic
+protection.
+
+Kubernetes supports encryption at rest through
+configured encryption providers. TLS protects
+Secret data during API communication.
+
+Encryption at rest was not independently configured
+or verified during this demonstration.
+
+Neither mechanism prevents exposure after a
+credential has been legitimately decrypted and
+distributed to a workload.
+
+\subsection{Least-Privilege Secret Access}
+
+The demonstrated Role permits retrieval of any
+individually named Secret within the namespace.
+
+A more restrictive configuration could use
+\texttt{resourceNames}.
+
+\begin{lstlisting}
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["db-secret"]
+  verbs: ["get"]
+\end{lstlisting}
+
+This configuration was analyzed as a recommended
+improvement but was not independently tested.
+
+\subsection{Indirect Secret Access}
+
+Direct API restrictions do not necessarily prevent
+indirect Secret exposure.
+
+A user authorized to create Pods may be able to
+reference Secrets in the same namespace and cause
+their contents to be distributed to a workload.
+
+\begin{center}
+\begin{tikzpicture}[node distance=10mm]
+
+\node[block] (user)
+{User with Pod creation permission};
+
+\node[block,below left=12mm and 3mm of user] (direct)
+{Direct Secret request\\Denied};
+
+\node[block,below right=12mm and 3mm of user] (pod)
+{Create Pod referencing Secret};
+
+\node[block,below=of pod] (inject)
+{Kubelet injects credentials};
+
+\node[block,below=of inject] (expose)
+{Potential credential disclosure};
+
+\draw[arrow] (user) -- (direct);
+\draw[arrow] (user) -- (pod);
+\draw[arrow] (pod) -- (inject);
+\draw[arrow] (inject) -- (expose);
+
+\end{tikzpicture}
+\end{center}
+
+This risk depends on workload creation permissions,
+admission controls, and the ability to retrieve or
+transmit credentials from the created workload.
+
+It was evaluated conceptually rather than
+independently exploited in this lab.
+
+\section{Recommended Production Controls}
+
+\begin{tabularx}{\textwidth}{YY}
+\toprule
+\textbf{Security Risk} & \textbf{Recommended Control} \\
+\midrule
+Unencrypted persistent Secret data &
+Configure encryption at rest \\
+
+Excessive API permissions &
+Least-privilege RBAC \\
+
+Indirect Secret retrieval &
+Restrict workload creation and enforce admission policies \\
+
+Plaintext provisioning artifacts &
+Secure Secret provisioning workflows \\
+
+Runtime credential exposure &
+Workload isolation and restricted container access \\
+
+Long-lived credentials &
+Automated rotation and external Secret management \\
+
+Stale application credentials &
+Controlled restarts or application-level reload mechanisms \\
+\bottomrule
+\end{tabularx}
+
+\section{Limitations}
+
+\begin{itemize}
+    \item The environment was an ephemeral Kubernetes
+    playground using synthetic credentials.
+
+    \item Secret encryption at rest was not configured
+    or independently verified.
+
+    \item External Secret management systems and KMS
+    providers were not deployed.
+
+    \item Secret propagation latency was not formally
+    measured.
+
+    \item Application-level credential reloading was
+    not evaluated.
+
+    \item The initial authorization check before
+    RoleBinding creation was skipped.
+
+    \item Restriction through \texttt{resourceNames}
+    was discussed but not experimentally verified.
+
+    \item Indirect Secret access through workload
+    creation was analyzed conceptually.
+
+    \item The command reference reconstructs the
+    experiment and includes additional verification
+    steps.
+\end{itemize}
+
+\section{Conclusion}
+
+This demonstration examined Kubernetes Secrets across
+their creation, distribution, rotation, and authorization
+lifecycle.
+
+Base64 decoding confirmed that encoded Secret values
+do not independently provide confidentiality.
+Inspection also revealed plaintext credential exposure
+through client-side application annotations.
+
+Credential rotation demonstrated that Secret-backed
+environment variables retain their startup values,
+while standard mounted Secret volumes eventually
+receive updated data.
+
+RBAC testing confirmed that namespace-scoped permissions
+can restrict Secret operations and that removing a
+RoleBinding revokes the associated API access.
+
+These findings demonstrate that Kubernetes Secret
+security requires defense in depth across storage,
+transport, authorization, workload isolation, and
+credential lifecycle management.
+
+\section*{References}
+
+\begin{enumerate}
+    \item Kubernetes Documentation, Secrets.\\
+    \url{https://kubernetes.io/docs/concepts/configuration/secret/}
+
+    \item Kubernetes Documentation, Good Practices
+    for Kubernetes Secrets.\\
+    \url{https://kubernetes.io/docs/concepts/security/secrets-good-practices/}
+
+    \item Kubernetes Documentation, Using RBAC Authorization.\\
+    \url{https://kubernetes.io/docs/reference/access-authn-authz/rbac/}
+
+    \item Kubernetes Documentation, Encrypting Confidential
+    Data at Rest.\\
+    \url{https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/}
+\end{enumerate}
+
+\end{document}
