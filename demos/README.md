@@ -16,7 +16,7 @@ Each demonstration will include:
 - [x] Services and DNS
 - [x] NetworkPolicies
 - [x] RBAC and ServiceAccounts
-- [ ] Secrets management
+- [x] Secrets management
 - [ ] Container hardening
 - [ ] Pod Security Admission
 - [ ] Resource management and health probes
